@@ -5,6 +5,8 @@
 
 #include "video/motion.h"
 
+#include <log/log.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -77,7 +79,7 @@ bool Motion::warm(VkRenderPass pass) {
     motionModule_ = MakeModule(g_, shaders::kMotionCompSpirv.code, shaders::kMotionCompSpirv.size);
     outputModule_ = MakeModule(g_, shaders::kOutputFragSpirv.code, shaders::kOutputFragSpirv.size);
     pyramidLayout_ = MakeSetLayout(g_, 1, 0, VK_SHADER_STAGE_FRAGMENT_BIT);
-    motionLayout_ = MakeSetLayout(g_, 5, 1, VK_SHADER_STAGE_COMPUTE_BIT);
+    motionLayout_ = MakeSetLayout(g_, 6, 1, VK_SHADER_STAGE_COMPUTE_BIT);
     outputLayout_ = MakeSetLayout(g_, 5, 0, VK_SHADER_STAGE_FRAGMENT_BIT);
     pyramidPipe_ = MakePipelineLayout(g_, pyramidLayout_);
     motionPipe_ = MakePipelineLayout(g_, motionLayout_);
@@ -87,6 +89,12 @@ bool Motion::warm(VkRenderPass pass) {
         motionModule_ == VK_NULL_HANDLE || outputModule_ == VK_NULL_HANDLE ||
         pyramidPipe_ == VK_NULL_HANDLE || motionPipe_ == VK_NULL_HANDLE ||
         outputPipe_ == VK_NULL_HANDLE) {
+        ALOGE("motion warm: samplers %d/%d pass %d modules %d/%d/%d/%d layouts %d/%d/%d",
+              linear_ != VK_NULL_HANDLE, nearest_ != VK_NULL_HANDLE, r8Pass_ != VK_NULL_HANDLE,
+              vertex_ != VK_NULL_HANDLE, pyramidModule_ != VK_NULL_HANDLE,
+              motionModule_ != VK_NULL_HANDLE, outputModule_ != VK_NULL_HANDLE,
+              pyramidPipe_ != VK_NULL_HANDLE, motionPipe_ != VK_NULL_HANDLE,
+              outputPipe_ != VK_NULL_HANDLE);
         return false;
     }
     pyramid_ = MakeFullscreen(g_, vertex_, pyramidModule_, pyramidPipe_, r8Pass_);
@@ -98,7 +106,15 @@ bool Motion::warm(VkRenderPass pass) {
     compute.stage.module = motionModule_;
     compute.stage.pName = "main";
     compute.layout = motionPipe_;
-    g_.CreateComputePipelines(g_.device, VK_NULL_HANDLE, 1, &compute, nullptr, &motion_);
+    const VkResult created =
+            g_.CreateComputePipelines(g_.device, VK_NULL_HANDLE, 1, &compute, nullptr, &motion_);
+    if (created != VK_SUCCESS) {
+        ALOGE("motion warm: compute pipeline creation failed: %d", created);
+    }
+    if (pyramid_ == VK_NULL_HANDLE || output_ == VK_NULL_HANDLE || motion_ == VK_NULL_HANDLE) {
+        ALOGE("motion warm: pipelines pyramid %d output %d motion %d",
+              pyramid_ != VK_NULL_HANDLE, output_ != VK_NULL_HANDLE, motion_ != VK_NULL_HANDLE);
+    }
     return pyramid_ != VK_NULL_HANDLE && output_ != VK_NULL_HANDLE && motion_ != VK_NULL_HANDLE;
 }
 
@@ -163,7 +179,7 @@ bool Motion::resize(uint32_t width, uint32_t height, VkImageView source, const V
     const uint32_t sets = 2 * (kLevels + kMotionSets + 1);
     const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             2 * (kLevels + 5 * kMotionSets + 5)},
+             2 * (kLevels + 6 * kMotionSets + 5)},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMotionSets},
     };
     VkDescriptorPoolCreateInfo pool = {};
@@ -192,7 +208,9 @@ bool Motion::resize(uint32_t width, uint32_t height, VkImageView source, const V
             const VkDescriptorSet set = AllocateSet(g_, pool_, motionLayout_);
             WriteSet(g_, set,
                      {Binding{luma_[p][k].view, read, nearest_},
-                      Binding{luma_[q][k].view, read, nearest_}, parent, input, globalIn},
+                      Binding{luma_[q][k].view, read, nearest_}, parent, input, globalIn,
+                      // No game velocity here: the shader reads the hint only when one is given.
+                      Binding{luma_[p][k].view, read, nearest_}},
                      &out);
             dispatch_[p][n++] = {set, pass, k};
         };

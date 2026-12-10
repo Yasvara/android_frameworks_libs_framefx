@@ -88,9 +88,17 @@ bool bringUp(Gpu* g) {
     VkPhysicalDeviceSamplerYcbcrConversionFeatures enabled = {};
     enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
     enabled.samplerYcbcrConversion = VK_TRUE;
+    // motion.comp writes its field to an rgba16f storage image, which is not a mandatory format.
+    VkPhysicalDeviceFeatures enabledFeatures = {};
+    enabledFeatures.shaderStorageImageExtendedFormats =
+            features.features.shaderStorageImageExtendedFormats;
+    if (!enabledFeatures.shaderStorageImageExtendedFormats) {
+        ALOGW("video: the GPU has no extended storage image formats");
+    }
     VkDeviceCreateInfo device = {};
     device.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device.pNext = &enabled;
+    device.pEnabledFeatures = &enabledFeatures;
     device.queueCreateInfoCount = 1;
     device.pQueueCreateInfos = &queue;
     device.enabledExtensionCount = static_cast<uint32_t>(std::size(kExtensions));

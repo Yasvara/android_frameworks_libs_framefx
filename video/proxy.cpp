@@ -39,6 +39,7 @@
 #include "video/afme_engine.h"
 #include "video/gpu.h"
 #include "video/motion.h"
+#include "video/sizing.h"
 #include "video/timeline.h"
 
 namespace framefx::video {
@@ -61,6 +62,16 @@ constexpr uint32_t kTileWidth = 16;   // RGBA8888 UBWC tile
 constexpr uint32_t kTileHeight = 4;
 // The SR filter builds its model on the DSP for 4 s: not for a video scrolled past.
 constexpr uint32_t kSuperresAfterFrames = 45;
+// A window size a layout animation steps through must hold before we reallocate for it.
+constexpr uint32_t kResizeStableFrames = 4;
+// A larger frame (the filter's output, or a window-sized buffer) redefines the stream only
+// when it lasts. Only consulted while the SR filter is on: with it off the frame is the stream.
+constexpr uint32_t kDecodedStableFrames = 4;
+// The SR filter must not follow a single transitional frame on or off.
+constexpr uint32_t kSuperresOffHysteresis = 6;
+// The motion target is voted again at most this often per stream if the panel sits below it.
+constexpr int kMaxVoteRetries = 3;
+constexpr int64_t kPanelCheckNs = 500'000'000;
 constexpr int kAfmeSettleFrames = 5;
 constexpr int64_t kAfmeMarginNs = 3'000'000;
 constexpr int kAfmeJudgeFrames = 60;
@@ -173,10 +184,6 @@ public:
                 native_window_set_usage(window, AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
                                                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
                 native_window_set_buffers_format(window, HAL_PIXEL_FORMAT_RGBA_8888);
-                if (outWidth_ != 0) {
-                    native_window_set_buffers_dimensions(window, static_cast<int>(outWidth_),
-                                                         static_cast<int>(outHeight_));
-                }
                 target_ = surface;
             } else {
                 ALOGW("video: the app's surface refused a connection: %d", err);
@@ -296,6 +303,7 @@ private:
             motion_ = std::make_unique<Motion>(g);
             if (!motion_->warm(pass_)) motion_.reset();
         }
+        ALOGI("motion engine %s (gpu subgroup capable %d)", motion_ ? "on" : "off", g.motion);
 
         VkCommandPoolCreateInfo commands = {};
         commands.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -461,48 +469,109 @@ private:
         const auto height = static_cast<uint32_t>(crop.height());
         if (width < kMinSide || height < kMinSide) return false;
         applySettings();
+        // The app's vote for its stream can overwrite ours (last writer wins): if the panel sits
+        // below the motion target, say ours again, rarely and at most a few times per stream.
+        const int64_t t = now();
+        if (hz_ > 0 && t - lastPanelNs_ >= kPanelCheckNs) {
+            lastPanelNs_ = t;
+            panelHz_ = panelHz();
+            effectiveHz_ = panelHz_ > 0 ? std::min(hz_, panelHz_) : hz_;
+            if (panelHz_ >= hz_) {
+                // The vote holds: a later drop is a new episode with its own retries.
+                voteRetries_ = 0;
+            } else if (panelHz_ > 0 && voteRetries_ < kMaxVoteRetries &&
+                       t - lastVoteNs_ > 1'000'000'000LL) {
+                voteFrameRateLocked(hz_);
+                voteRetries_++;
+            }
+        } else if (hz_ == 0) {
+            effectiveHz_ = 0;
+        }
         const int turns = turnsOf(item.mTransform);
-        const bool multiplied = isMultiplied(width, height);
+        // Query the window once per frame: isMultiplied() and the upscale sizing share it.
+        int winWidth = 0;
+        int winHeight = 0;
+        ANativeWindow* window = target_.get();
+        window->query(window, NATIVE_WINDOW_DEFAULT_WIDTH, &winWidth);
+        window->query(window, NATIVE_WINDOW_DEFAULT_HEIGHT, &winHeight);
+        const bool multiplied = isMultiplied(width, height, winWidth, winHeight);
         uint32_t outWidth = width;
         uint32_t outHeight = height;
         bool superres = false;
-        if (upscaleOn_) {
-            int w = 0;
-            int h = 0;
-            ANativeWindow* window = target_.get();
-            if (window->query(window, NATIVE_WINDOW_DEFAULT_WIDTH, &w) == 0 &&
-                window->query(window, NATIVE_WINDOW_DEFAULT_HEIGHT, &h) == 0 && w > 0 && h > 0) {
-                if ((turns & 1) != 0) std::swap(w, h);
-                // Some apps fix the surface at the video's size and let the display scale it: all
-                // that says is that the video is shown as large as it fits.
-                if (static_cast<uint32_t>(w) == decodedWidth_ &&
-                    static_cast<uint32_t>(h) == decodedHeight_) {
-                    int hint = 0;
-                    window->query(window, NATIVE_WINDOW_TRANSFORM_HINT, &hint);
-                    const bool sideways = (hint & HAL_TRANSFORM_ROT_90) != 0;
-                    fitDisplay(width, height, turns, sideways, &w, &h);
-                }
-                const auto shownWidth = static_cast<uint32_t>(w);
-                const auto shownHeight = static_cast<uint32_t>(h);
-                // The window scales the frame anyway: only this much is worth redrawing for. The
-                // filter's frames can outgrow it, and go no further through the chain than it shows.
-                if ((shownWidth * 100 >= width * 105 && shownHeight * 100 >= height * 105) ||
-                    (multiplied && shownWidth <= width && shownHeight <= height)) {
-                    outWidth = shownWidth;
-                    outHeight = shownHeight;
-                }
-                superres = status_.frames >= kSuperresAfterFrames &&
-                           superresScale(decodedWidth_, decodedHeight_) > 1 &&
-                           shownWidth * 100 >= decodedWidth_ * 125 &&
-                           shownHeight * 100 >= decodedHeight_ * 125;
+        if (upscaleOn_ && WindowSizeIsReal(winWidth, winHeight)) {
+            int w = winWidth;
+            int h = winHeight;
+            if ((turns & 1) != 0) std::swap(w, h);
+            // Some apps fix the surface at the video's size and let the display scale it: all
+            // that says is that the video is shown as large as it fits.
+            if (static_cast<uint32_t>(w) == decodedWidth_ &&
+                static_cast<uint32_t>(h) == decodedHeight_) {
+                int hint = 0;
+                window->query(window, NATIVE_WINDOW_TRANSFORM_HINT, &hint);
+                const bool sideways = (hint & HAL_TRANSFORM_ROT_90) != 0;
+                fitDisplay(width, height, turns, sideways, &w, &h);
+            }
+            const auto shownWidth = static_cast<uint32_t>(w);
+            const auto shownHeight = static_cast<uint32_t>(h);
+            // Fit the frame's aspect inside the window, so a layout animation that steps the
+            // window's height (2604 -> 2452 -> 2296) all lands on one output size.
+            const Extent fitted = FitExtent(width, height, shownWidth, shownHeight);
+            // The window scales the frame anyway: only this much is worth redrawing for. The
+            // filter's frames can outgrow it, and go no further through the chain than it shows.
+            if ((fitted.width * 100 >= width * 105 && fitted.height * 100 >= height * 105) ||
+                (fitted.width <= width && fitted.height <= height)) {
+                outWidth = fitted.width;
+                outHeight = fitted.height;
+            }
+            superres = status_.frames >= kSuperresAfterFrames &&
+                       superresScale(decodedWidth_, decodedHeight_) > 1 &&
+                       shownWidth * 100 >= decodedWidth_ * 125 &&
+                       shownHeight * 100 >= decodedHeight_ * 125;
+        }
+        // Latch the filter: a single transitional frame must not flip it off and on again.
+        if (superres) {
+            superresOffStreak_ = 0;
+            superres_.store(true, std::memory_order_relaxed);
+        } else if (!upscaleOn_) {
+            superresOffStreak_ = 0;
+            superres_.store(false, std::memory_order_relaxed);
+        } else if (superres_.load(std::memory_order_relaxed)) {
+            if (++superresOffStreak_ >= kSuperresOffHysteresis) {
+                superres_.store(false, std::memory_order_relaxed);
+                superresOffStreak_ = 0;
             }
         }
-        superres_.store(superres, std::memory_order_relaxed);
         // Adreno corrupts a UBWC tile that a pass with heavy sampling covers only in part: the
         // window's buffers are whole tiles, the frame stretched over the few lines more.
         outWidth = (outWidth + kTileWidth - 1) / kTileWidth * kTileWidth;
         outHeight = (outHeight + kTileHeight - 1) / kTileHeight * kTileHeight;
         const bool motion = hz_ > 0;
+        // A window size a layout animation is stepping through is not worth a reallocation:
+        // hold it until it lasts, unless the frame itself changed. Compare against the current
+        // output bounds, not the candidate, or every shrink of a large source looks like input.
+        const bool inputChanged = (std::min(width, outWidth_) != width_ ||
+                                   std::min(height, outHeight_) != height_ ||
+                                   turns != turns_ || motion != chainMotion_ ||
+                                   outWidth_ == 0 || outHeight_ == 0);
+        if (!inputChanged && (outWidth != outWidth_ || outHeight != outHeight_)) {
+            if (outWidth == pendingOutWidth_ && outHeight == pendingOutHeight_) {
+                pendingOutFrames_++;
+            } else {
+                pendingOutWidth_ = outWidth;
+                pendingOutHeight_ = outHeight;
+                pendingOutFrames_ = 1;
+            }
+            if (pendingOutFrames_ < kResizeStableFrames) {
+                outWidth = outWidth_;
+                outHeight = outHeight_;
+            } else {
+                pendingOutFrames_ = 0;
+            }
+        } else {
+            pendingOutWidth_ = 0;
+            pendingOutHeight_ = 0;
+            pendingOutFrames_ = 0;
+        }
         const uint32_t sceneWidth = std::min(width, outWidth);
         const uint32_t sceneHeight = std::min(height, outHeight);
         if ((sceneWidth != width_ || sceneHeight != height_ || outWidth != outWidth_ ||
@@ -540,22 +609,39 @@ private:
     // Whether this frame is the decoder's own size times what the SR filter multiplies that by.
     // Otherwise it is what the decoder makes now: a stream can be exactly that much larger than the
     // last one, and an app that fixes its surface at the video's size moves it along.
-    bool isMultiplied(uint32_t width, uint32_t height) {
-        int w = 0;
-        int h = 0;
-        ANativeWindow* window = target_.get();
-        window->query(window, NATIVE_WINDOW_DEFAULT_WIDTH, &w);
-        window->query(window, NATIVE_WINDOW_DEFAULT_HEIGHT, &h);
-        const uint32_t windowSide = static_cast<uint32_t>(std::max(w, h));
+    bool isMultiplied(uint32_t width, uint32_t height, int winWidth, int winHeight) {
+        const uint32_t windowSide = static_cast<uint32_t>(std::max(winWidth, winHeight));
         const uint32_t scale = superresScale(decodedWidth_, decodedHeight_);
         if (scale > 1 && superres_.load(std::memory_order_relaxed) &&
             width == decodedWidth_ * scale && height == decodedHeight_ * scale &&
             (windowSide == decodedWindowSide_ || windowSide != std::max(width, height))) {
             return true;
         }
-        decodedWidth_ = width;
-        decodedHeight_ = height;
-        decodedWindowSide_ = windowSide;
+        // With the filter off, a frame is the stream: adopt it on frame 0, no lag.
+        if (decodedWidth_ == 0 || decodedHeight_ == 0 ||
+            !superres_.load(std::memory_order_relaxed) ||
+            (width <= decodedWidth_ && height <= decodedHeight_)) {
+            decodedWidth_ = width;
+            decodedHeight_ = height;
+            decodedWindowSide_ = windowSide;
+            candidateFrames_ = 0;
+            return false;
+        }
+        // With the filter on, a larger frame is the filter's output or a window-sized buffer,
+        // not necessarily the stream: it redefines the stream only when it lasts.
+        if (width == candidateWidth_ && height == candidateHeight_) {
+            candidateFrames_++;
+        } else {
+            candidateWidth_ = width;
+            candidateHeight_ = height;
+            candidateFrames_ = 1;
+        }
+        if (candidateFrames_ >= kDecodedStableFrames) {
+            decodedWidth_ = width;
+            decodedHeight_ = height;
+            decodedWindowSide_ = windowSide;
+            candidateFrames_ = 0;
+        }
         return false;
     }
 
@@ -704,7 +790,9 @@ private:
             if (std::abs(t + mediaOffset_ - t0) > kClockSlipNs) mediaOffset_ = t0 + kMediaLeadNs - t;
             t += mediaOffset_;
         }
-        int64_t period = 1'000'000'000LL / hz_;
+        // Pace to what the panel can show: generating for refreshes that never latch is waste.
+        const int pacedHz = std::max(1, effectiveHz_ > 0 ? effectiveHz_ : hz_);
+        int64_t period = 1'000'000'000LL / pacedHz;
         const int64_t ahead = std::min(period * 3 / 2, kMaxQueueAheadNs);
         analysisNs_ = std::max(t0 - frameBegan_, analysisNs_ - analysisNs_ / 8);
         // AFME has the one frame, halfway. The next real frame starts here once this one has gone,
@@ -963,13 +1051,39 @@ private:
         }
         // The panel at the rate the frames are laid out for. A surface drawn into the app's own
         // window, a TextureView, has no layer to vote with, and its redraws speak for it.
-        if (target_ != nullptr && hz_ != votedHz_) {
-            target_->setFrameRate(static_cast<float>(hz_),
-                                  hz_ > 0 ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
-                                          : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
-                                  ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
-            votedHz_ = hz_;
+        if (hz_ != votedHz_) {
+            voteFrameRateLocked(hz_);
         }
+    }
+
+    // One Binder transaction per call (BLASTBufferQueue::setFrameRate commits a transaction), so
+    // only on a change, a stream start, or a rare retry - never per frame. The app votes its own
+    // rate on the same layer, last writer wins, so a motion target above the app's needs ALWAYS.
+    void voteFrameRateLocked(int hz) {
+        if (target_ == nullptr) return;
+        target_->setFrameRate(static_cast<float>(hz),
+                              hz > 0 ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                     : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                              hz > 0 ? ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS
+                                     : ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        votedHz_ = hz;
+        lastVoteNs_ = now();
+        ALOGI("frame rate vote %d Hz (panel %d Hz)", hz, panelHz_);
+    }
+
+    // The panel's actual refresh from the local frame timing (no IPC), 0 when unknown.
+    int panelHz() {
+        if (target_ == nullptr) return 0;
+        if (!timestampsEnabled_) {
+            if (native_window_enable_frame_timestamps(target_.get(), true) != 0) return 0;
+            timestampsEnabled_ = true;
+        }
+        int64_t interval = 0;
+        if (native_window_get_compositor_timing(target_.get(), nullptr, &interval, nullptr) != 0) {
+            return 0;
+        }
+        if (interval < 4'000'000 || interval > 50'000'000) return 0;
+        return static_cast<int>((1'000'000'000LL + interval / 2) / interval);
     }
 
     void convert(VkCommandBuffer cb, const Source& source, VkFramebuffer target) {
@@ -1102,6 +1216,11 @@ private:
         pairPrimed_ = false;
         afmeAt_ = {};
         afmeFrame_ = false;
+        // A new stream: the app's vote for it usually lands after ours.
+        if (hz_ > 0) {
+            voteFrameRateLocked(hz_);
+            voteRetries_ = 0;
+        }
         return true;
     }
 
@@ -1568,20 +1687,36 @@ private:
             waitRing();
             if (hasKelirTarget_) {
                 kelir::vulkan::destroySwapchain(gpu_->device, kelirKey());
-                kelir::vulkan::onOffscreen(gpu_->device, kelirKey(), kFormat,
-                                           {outWidth_, outHeight_}, turns_);
+                // No offscreen target for a size nobody shows: resize() makes the next one.
+                hasKelirTarget_ = false;
             }
             for (auto& [id, o] : outputs_) freeOutput(o);
             outputs_.clear();
         }
         if (votedHz_ != 0) {
-            target_->setFrameRate(0.0f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
-                                  ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            voteFrameRateLocked(0);
         }
-        votedHz_ = 0;
         target_->setDequeueTimeout(-1);
         native_window_api_disconnect(target_.get(), NATIVE_WINDOW_API_MEDIA);
         target_.clear();
+        // The next window starts fresh: nothing of this one's size or filter state.
+        decodedWidth_ = 0;
+        decodedHeight_ = 0;
+        decodedWindowSide_ = 0;
+        outWidth_ = 0;
+        outHeight_ = 0;
+        pendingOutWidth_ = 0;
+        pendingOutHeight_ = 0;
+        pendingOutFrames_ = 0;
+        candidateWidth_ = 0;
+        candidateHeight_ = 0;
+        candidateFrames_ = 0;
+        superresOffStreak_ = 0;
+        superres_.store(false, std::memory_order_relaxed);
+        effectiveHz_ = 0;
+        panelHz_ = 0;
+        voteRetries_ = 0;
+        timestampsEnabled_ = false;
     }
 
     sp<BufferItemConsumer> consumer_;
@@ -1643,6 +1778,14 @@ private:
     uint32_t height_ = 0;
     uint32_t outWidth_ = 0;
     uint32_t outHeight_ = 0;
+    // A pending window size, and a pending stream size, each waiting to last.
+    uint32_t pendingOutWidth_ = 0;
+    uint32_t pendingOutHeight_ = 0;
+    uint32_t pendingOutFrames_ = 0;
+    uint32_t candidateWidth_ = 0;
+    uint32_t candidateHeight_ = 0;
+    uint32_t candidateFrames_ = 0;
+    uint32_t superresOffStreak_ = 0;
     int turns_ = 0;
     bool chainMotion_ = false;
     Image scene_;  // the frame as RGB
@@ -1694,6 +1837,12 @@ private:
     std::shared_ptr<const kelir::Plan> running_;
     int hz_ = 0;
     int votedHz_ = 0;
+    int effectiveHz_ = 0;
+    int panelHz_ = 0;
+    int voteRetries_ = 0;
+    int64_t lastVoteNs_ = 0;
+    int64_t lastPanelNs_ = 0;
+    bool timestampsEnabled_ = false;
     bool upscaleOn_ = false;
     std::atomic<bool> superres_{false};
     float smoothness_ = 1.0f;
