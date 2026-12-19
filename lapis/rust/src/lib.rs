@@ -10,7 +10,6 @@ mod classify;
 mod ffi;
 mod gbuffer;
 mod glass;
-mod hud;
 mod model;
 mod orient;
 mod roles;

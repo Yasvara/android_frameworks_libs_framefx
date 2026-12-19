@@ -51,7 +51,6 @@ const prop_info* gProp = nullptr;
 uint32_t gPropSerial = 0;
 std::atomic<bool> gEnabled = false;
 std::atomic<bool> gDrawList = false;
-std::atomic<bool> gHudDraws = false;
 std::atomic<int> gCutDraw = -1;
 bool gFull = false;
 std::atomic<int> gMissesLeft = 0;
@@ -396,7 +395,6 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
         }
         ALOGI("%s", line.c_str());
         if (p.draws > 8 && !p.drawTrace.empty()) ALOGI("survey     draws %s", p.drawTrace.c_str());
-        for (const std::string& hud : lapis::hudSurveyLines(frame, index)) ALOGI("%s", hud.c_str());
         // The constants of a single-draw pass that reads depth, a matrix per line.
         const bool readsDepth = std::any_of(p.reads.begin(), p.reads.end(),
                                             [&](ImageId id) { return log.depth(id); });
@@ -423,8 +421,6 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
           static_cast<int>(roles.tier), static_cast<int>(roles.miss), roles.depth,
           roles.depthStored ? " stored" : "", roles.scene, uiPass, log.shown(roles.target),
           roles.velocity);
-    const std::string hud = lapis::hudSurveySummary(frame);
-    if (!hud.empty()) ALOGI("%s", hud.c_str());
 }
 
 // The value the property holds now, and whether it names this process. Takes its options.
@@ -445,7 +441,6 @@ bool readProperty(std::string* value) {
     bool full = false;
     bool draws = false;
     bool misses = false;
-    bool hud = false;
     int cut = -1;
     for (const std::string& word : android::base::Split(*value, ",")) {
         if (word == pkg) {
@@ -456,15 +451,12 @@ bool readProperty(std::string* value) {
             draws = true;
         } else if (word == "misses") {
             misses = true;
-        } else if (word == "hud") {
-            hud = true;
         } else if (android::base::StartsWith(word, "cut=")) {
             android::base::ParseInt(word.substr(4), &cut, 0);
         }
     }
     gFull = full;
     gDrawList = draws;
-    gHudDraws = named && hud;
     gCutDraw = cut;
     gMissesLeft = named && misses ? kMissesPerValue : 0;
     return named;
@@ -482,10 +474,6 @@ bool shooting() {
 
 bool drawList() {
     return gDrawList.load(std::memory_order_relaxed) && shooting();
-}
-
-bool hudDraws() {
-    return gHudDraws.load(std::memory_order_relaxed) && enabled();
 }
 
 struct StartWords {

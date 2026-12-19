@@ -95,7 +95,7 @@ struct TrackerState {
 class Tracker {
   public:
     static constexpr int kEngageFrames = 8;
-    static constexpr int kGraceFrames = 2;
+    static constexpr int kGraceFrames = 4;
 
     // Returns whether this frame's `roles` may be tapped.
     bool update(const Roles& roles, uint32_t width, uint32_t height);

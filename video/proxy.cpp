@@ -10,6 +10,7 @@
 #include <android/hardware_buffer.h>
 #include <gui/BufferItem.h>
 #include <gui/BufferItemConsumer.h>
+#include <gui/IGraphicBufferConsumer.h>
 #include <gui/Surface.h>
 #include <log/log.h>
 #include <pthread.h>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -36,7 +38,7 @@
 #include "kelir/vulkan.h"
 #include "luwes/shaders.h"
 #include "src/engine.h"
-#include "video/afme_engine.h"
+#include "video/ffi.h"
 #include "video/gpu.h"
 #include "video/motion.h"
 #include "video/sizing.h"
@@ -58,49 +60,31 @@ constexpr size_t kMaxSources = 40;    // decoder buffers imported; the decoder k
 constexpr size_t kMaxOutputs = 12;    // window buffers imported
 constexpr int kMaxDequeued = 4;       // queued frames wait for their time on the window's side
 constexpr int kMinSide = 16;          // smaller is a blank buffer pushed at shutdown, not video
-constexpr uint32_t kTileWidth = 16;   // RGBA8888 UBWC tile
-constexpr uint32_t kTileHeight = 4;
-// The SR filter builds its model on the DSP for 4 s: not for a video scrolled past.
-constexpr uint32_t kSuperresAfterFrames = 45;
 // A window size a layout animation steps through must hold before we reallocate for it.
 constexpr uint32_t kResizeStableFrames = 4;
-// A larger frame (the filter's output, or a window-sized buffer) redefines the stream only
-// when it lasts. Only consulted while the SR filter is on: with it off the frame is the stream.
-constexpr uint32_t kDecodedStableFrames = 4;
-// The SR filter must not follow a single transitional frame on or off.
-constexpr uint32_t kSuperresOffHysteresis = 6;
 // The motion target is voted again at most this often per stream if the panel sits below it.
 constexpr int kMaxVoteRetries = 3;
 constexpr int64_t kPanelCheckNs = 500'000'000;
-constexpr int kAfmeSettleFrames = 5;
-constexpr int64_t kAfmeMarginNs = 3'000'000;
-constexpr int kAfmeJudgeFrames = 60;
 constexpr uint64_t kFenceTimeoutNs = 1'000'000'000;
-constexpr nsecs_t kDequeueTimeoutNs = 50'000'000;
+constexpr uint64_t kTeardownFenceTimeoutNs = 100'000'000;
+constexpr nsecs_t kDequeueTimeoutNs = 16'000'000;
 constexpr int64_t kReportNs = 1'000'000'000;
-constexpr int64_t kClockFarNs = 1'000'000'000;  // past this a timestamp is a media time, not a clock
-constexpr int64_t kClockSlipNs = 200'000'000;
-constexpr int64_t kMediaLeadNs = 16'000'000;
-constexpr int64_t kBehindNs = 50'000'000;
 constexpr int64_t kRenderBudgetNs = 3'000'000;  // to get one present through the GPU
 constexpr int64_t kMaxRenderBudgetNs = 10'000'000;
 constexpr int64_t kMaxQueueAheadNs = 20'000'000;
+constexpr int64_t kMaxPresentWaitNs = 100'000'000;
 
-// What Xiaomi's SR filter multiplies a decoder's frame by: the sizes its SM8735 models take, which
-// libmialgo holds in a table of its own.
-uint32_t superresScale(uint32_t width, uint32_t height) {
-    const uint32_t longSide = std::max(width, height);
-    const uint32_t shortSide = std::min(width, height);
-    if (longSide <= 640 && shortSide <= 384) return 5;
-    if (longSide <= 960 && shortSide <= 544) return 3;
-    if (longSide <= 1280 && shortSide <= 720) return 2;
-    return 1;
-}
+std::atomic<uint64_t> gNextProxyId{1};
 
 int64_t now() {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
+}
+
+bool isSurfaceAbandoned(int err) {
+    return err == -ENODEV || err == android::NO_INIT || err == android::DEAD_OBJECT ||
+            err == -EPIPE;
 }
 
 // Decoders tag the frame's standard and transfer, or nothing for an unknown one.
@@ -150,15 +134,76 @@ int turnsOf(uint32_t transform) {
     }
 }
 
-// AFME outlives a proxy: a feed's next video is usually shown at the same size.
-std::mutex gIdleAfmeLock;
-std::unique_ptr<AfmeEngine> gIdleAfme;
+// RAII guard for a BufferItem acquired from BufferItemConsumer.
+class AcquiredBuffer {
+public:
+    AcquiredBuffer(const sp<BufferItemConsumer>& consumer, BufferItem item)
+        : consumer_(consumer), item_(std::move(item)), releaseFence_(item_.mFence) {}
+    ~AcquiredBuffer() { release(); }
+
+    AcquiredBuffer(const AcquiredBuffer&) = delete;
+    AcquiredBuffer& operator=(const AcquiredBuffer&) = delete;
+
+    const BufferItem& item() const { return item_; }
+    void setReleaseFence(sp<Fence> fence) { releaseFence_ = std::move(fence); }
+
+    android::status_t release() {
+        if (!released_) {
+            released_ = true;
+            return consumer_->releaseBuffer(item_, releaseFence_);
+        }
+        return android::OK;
+    }
+
+private:
+    sp<BufferItemConsumer> consumer_;
+    BufferItem item_;
+    sp<Fence> releaseFence_;
+    bool released_ = false;
+};
+
+// RAII guard for an ANativeWindowBuffer dequeued from a target Surface.
+class DequeuedBuffer {
+public:
+    DequeuedBuffer(ANativeWindow* window, ANativeWindowBuffer* buffer, int fenceFd)
+        : window_(window), buffer_(buffer), fenceFd_(fenceFd) {}
+    ~DequeuedBuffer() {
+        if (window_ != nullptr && buffer_ != nullptr) {
+            window_->cancelBuffer(window_, buffer_, fenceFd_);
+        } else if (fenceFd_ >= 0) {
+            ::close(fenceFd_);
+        }
+    }
+
+    DequeuedBuffer(const DequeuedBuffer&) = delete;
+    DequeuedBuffer& operator=(const DequeuedBuffer&) = delete;
+
+    ANativeWindowBuffer* buffer() const { return buffer_; }
+    int takeFence() {
+        const int fd = fenceFd_;
+        fenceFd_ = -1;
+        return fd;
+    }
+    void commit() {
+        window_ = nullptr;
+        buffer_ = nullptr;
+        if (fenceFd_ >= 0) {
+            ::close(fenceFd_);
+            fenceFd_ = -1;
+        }
+    }
+
+private:
+    ANativeWindow* window_ = nullptr;
+    ANativeWindowBuffer* buffer_ = nullptr;
+    int fenceFd_ = -1;
+};
 
 class Proxy : public BufferItemConsumer::FrameAvailableListener {
 public:
-    Proxy() {
+    Proxy() : proxyId_(gNextProxyId.fetch_add(1, std::memory_order_relaxed)) {
         std::tie(consumer_, input_) =
-                BufferItemConsumer::create(AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
+                BufferItemConsumer::create(AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 2);
         consumer_->setName(android::String8("framefx-video"));
     }
 
@@ -169,28 +214,45 @@ public:
 
     int32_t state() const { return state_.load(std::memory_order_acquire); }
     ANativeWindow* input() const { return input_.get(); }
-    bool wantsSuperres() const { return superres_.load(std::memory_order_relaxed); }
+    bool wantsSuperres() const { return false; }
 
     int32_t attach(ANativeWindow* window) {
-        int err;
+        if (window == nullptr) {
+            detach();
+            return -EINVAL;
+        }
+        int err = 0;
+        bool changed = false;
         {
             std::lock_guard target(targetLock_);
-            disconnectLocked();
             const sp<Surface> surface = static_cast<Surface*>(window);
-            err = native_window_api_connect(window, NATIVE_WINDOW_API_MEDIA);
-            if (err == 0) {
-                surface->setDequeueTimeout(kDequeueTimeoutNs);
-                surface->setMaxDequeuedBufferCount(kMaxDequeued);
-                native_window_set_usage(window, AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                                                AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
-                native_window_set_buffers_format(window, HAL_PIXEL_FORMAT_RGBA_8888);
-                target_ = surface;
+            uint64_t newId = 0;
+            const bool hasNewId = (surface->getUniqueId(&newId) == android::OK);
+            const bool sameTarget = (hasNewId && targetId_ != 0)
+                    ? (targetId_ == newId)
+                    : (target_.get() == window);
+            if (sameTarget) {
+                err = 0;
             } else {
-                ALOGW("video: the app's surface refused a connection: %d", err);
+                err = native_window_api_connect(window, NATIVE_WINDOW_API_MEDIA);
+                if (err == 0) {
+                    disconnectLocked();
+                    surface->setDequeueTimeout(kDequeueTimeoutNs);
+                    surface->setMaxDequeuedBufferCount(kMaxDequeued);
+                    native_window_set_usage(window, AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                                                    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE);
+                    native_window_set_buffers_format(window, HAL_PIXEL_FORMAT_RGBA_8888);
+                    target_ = surface;
+                    targetId_ = hasNewId ? newId : 0;
+                    changed = true;
+                } else {
+                    ALOGW("video: the app's surface refused a connection: %d", err);
+                }
             }
         }
         std::lock_guard lock(lock_);
         open_ = true;
+        if (changed) targetChanged_ = true;
         frames_.notify_all();
         return err;
     }
@@ -199,9 +261,12 @@ public:
         {
             std::lock_guard target(targetLock_);
             disconnectLocked();
+            drainConsumerLocked();
         }
         std::lock_guard lock(lock_);
-        open_ = true;
+        open_ = false;
+        targetChanged_ = true;
+        pending_ = 0;
         frames_.notify_all();
     }
 
@@ -211,13 +276,43 @@ public:
             stopping_ = true;
             frames_.notify_all();
         }
-        worker_.join();
+        if (worker_.joinable()) worker_.join();
         consumer_.clear();  // abandons the queue
+        {
+            std::lock_guard target(targetLock_);
+            disconnectLocked();
+        }
+        Engine::get().unregisterVideo(proxyId_);
+    }
+
+    void flush() {
+        {
+            std::lock_guard lock(lock_);
+            flushing_ = true;
+            pending_ = 0;
+            frames_.notify_all();
+        }
         std::lock_guard target(targetLock_);
-        disconnectLocked();
+        if (gpu_ != nullptr) waitRing(kTeardownFenceTimeoutNs);
+        drainConsumerLocked();
+        timeline_.reset();
+        clockSync_ = {};
+        hasPair_ = false;
+        pairPrimed_ = false;
+        resizeState_ = {};
+        {
+            std::lock_guard lock(lock_);
+            flushing_ = false;
+        }
     }
 
     void onFrameAvailable(const BufferItem&) override {
+        std::lock_guard lock(lock_);
+        pending_++;
+        frames_.notify_all();
+    }
+
+    void onFrameReplaced(const BufferItem&) override {
         std::lock_guard lock(lock_);
         pending_++;
         frames_.notify_all();
@@ -230,6 +325,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        uint64_t lastUsed = 0;
     };
 
     struct Output {
@@ -238,6 +334,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        uint64_t lastUsed = 0;
     };
 
     struct Slot {
@@ -252,13 +349,25 @@ private:
         uint64_t stage = 0;
     };
 
+    struct ReportSnapshot {
+        bool hasVideo = false;
+        VideoStatus video;
+        bool hasKelir = false;
+        KelirTargetStatus kelir;
+    };
+
     void run() {
         pthread_setname_np(pthread_self(), "framefx-video");
         const int64_t began = now();
         gpu_ = GetGpu();
         const int64_t gpu = now();
         if (gpu_ == nullptr || !warm()) {
-            decline(VideoReason::kGpu);
+            ReportSnapshot snap;
+            {
+                std::lock_guard target(targetLock_);
+                declineLocked(VideoReason::kGpu, &snap);
+            }
+            publishReport(snap);
             state_.store(FRAMEFX_VIDEO_FAILED, std::memory_order_release);
         } else {
             state_.store(FRAMEFX_VIDEO_READY, std::memory_order_release);
@@ -267,11 +376,31 @@ private:
               Engine::get().package().c_str(), (gpu - began) / 1e6, (now() - gpu) / 1e6);
         setpriority(PRIO_PROCESS, 0, -4);
         for (;;) {
+            bool doDrain = false;
             {
                 std::unique_lock lock(lock_);
-                frames_.wait(lock, [this] { return stopping_ || (pending_ > 0 && open_); });
+                frames_.wait(lock, [this] {
+                    return stopping_ || flushing_ || targetChanged_ || pending_ > 0;
+                });
                 if (stopping_) break;
-                pending_--;
+                if (targetChanged_) targetChanged_ = false;
+                if (flushing_) {
+                    flushing_ = false;
+                    pending_ = 0;
+                    doDrain = true;
+                } else if (!open_) {
+                    pending_ = 0;
+                    doDrain = true;
+                } else if (pending_ > 0) {
+                    pending_--;
+                } else {
+                    continue;
+                }
+            }
+            if (doDrain) {
+                std::lock_guard target(targetLock_);
+                drainConsumerLocked();
+                continue;
             }
             frame();
         }
@@ -281,6 +410,7 @@ private:
     // What every frame needs but the decoder's format, so the first frame costs little.
     bool warm() {
         const Gpu& g = *gpu_;
+        queueIndex_ = g.pickQueue();
         pass_ = MakePass(g, kFormat);
         if (pass_ == VK_NULL_HANDLE) return false;
         namespace shaders = luwes::shaders;
@@ -303,7 +433,8 @@ private:
             motion_ = std::make_unique<Motion>(g);
             if (!motion_->warm(pass_)) motion_.reset();
         }
-        ALOGI("motion engine %s (gpu subgroup capable %d)", motion_ ? "on" : "off", g.motion);
+        ALOGI("motion engine %s (gpu subgroup capable %d, queue %u/%u)", motion_ ? "on" : "off",
+              g.motion, queueIndex_, g.queueCount);
 
         VkCommandPoolCreateInfo commands = {};
         commands.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -385,15 +516,25 @@ private:
         return count;
     }
 
-    void decline(VideoReason reason) {
+    void declineLocked(VideoReason reason, ReportSnapshot* snap) {
         status_.state = VideoState::kDeclined;
         status_.reason = reason;
-        Engine::get().reportVideo(status_);
-        KelirTargetStatus t;
-        t.state = KelirState::kDeclined;
-        t.reason = reason == VideoReason::kHdr ? KelirReason::kHdr : KelirReason::kResources;
-        t.api = Api::kVulkan;
-        Engine::get().reportKelir(t);
+        status_.superres = false;
+        if (snap != nullptr) {
+            snap->hasVideo = true;
+            snap->video = status_;
+            snap->hasKelir = true;
+            snap->kelir = KelirTargetStatus{};
+            snap->kelir.state = KelirState::kDeclined;
+            snap->kelir.reason =
+                    reason == VideoReason::kHdr ? KelirReason::kHdr : KelirReason::kResources;
+            snap->kelir.api = Api::kVulkan;
+        }
+    }
+
+    void publishReport(const ReportSnapshot& snap) {
+        if (snap.hasVideo) Engine::get().reportVideo(proxyId_, snap.video);
+        if (snap.hasKelir) Engine::get().reportKelir(proxyId_, snap.kelir);
     }
 
     void frame() {
@@ -405,61 +546,103 @@ private:
             std::lock_guard lock(lock_);
             newerWaiting = pending_ > 0;
         }
+        ReportSnapshot snap;
         {
             std::lock_guard target(targetLock_);
-            BufferItem item;
-            if (consumer_->acquireBuffer(&item, 0, false) != android::OK) return;
+            BufferItem rawItem;
+            if (consumer_->acquireBuffer(&rawItem, 0, false) != android::OK) return;
+            AcquiredBuffer acquired(consumer_, std::move(rawItem));
+            const BufferItem& item = acquired.item();
+            const uint64_t bufferId =
+                    item.mGraphicBuffer != nullptr ? item.mGraphicBuffer->getId() : 0;
+            if (target_ == nullptr) {
+                status_.dropped++;
+                const android::status_t releaseErr = acquired.release();
+                if (releaseErr == android::IGraphicBufferConsumer::STALE_BUFFER_SLOT &&
+                    bufferId != 0) {
+                    evictSourceByIdLocked(bufferId);
+                }
+                return;
+            }
             // Far behind with newer frames waiting, after a stall of any kind: going through them
             // all would show as the video rushing to catch up.
             if (newerWaiting && isBehind(item, frameBegan_)) {
                 status_.dropped++;
-                if (afmeOn_) judgeAfme(true);
-                consumer_->releaseBuffer(item, item.mFence);
+                const android::status_t releaseErr = acquired.release();
+                if (releaseErr == android::IGraphicBufferConsumer::STALE_BUFFER_SLOT &&
+                    bufferId != 0) {
+                    evictSourceByIdLocked(bufferId);
+                }
                 return;
             }
             sp<Fence> done = Fence::NO_FENCE;
-            bool ok = state() == FRAMEFX_VIDEO_READY && prepare(item);
-            if (ok) ok = hz_ > 0 ? analyze(item, presents, &count) : draw(item, &done);
+            bool ok = state() == FRAMEFX_VIDEO_READY && prepare(item, &snap);
+            if (ok) {
+                ok = hz_ > 0 ? analyze(item, presents, &count, &snap) : draw(item, &done, &snap);
+            }
             if (!ok) status_.dropped++;
-            consumer_->releaseBuffer(item, done);
+            acquired.setReleaseFence(done);
+            const android::status_t releaseErr = acquired.release();
+            if (releaseErr == android::IGraphicBufferConsumer::STALE_BUFFER_SLOT &&
+                bufferId != 0) {
+                evictSourceByIdLocked(bufferId);
+            }
+        }
+        if (snap.hasVideo || snap.hasKelir) {
+            publishReport(snap);
+            snap = ReportSnapshot{};
         }
         for (int i = 0; i < count; i++) {
             const Present& p = presents[i];
-            const int64_t start = p.when - readyNs_ - (p.real ? earlyNs_ : 0);
+            const int64_t tNow = now();
+            const int64_t start = ffi::framefx_video_clamp_wait_until(p.when - readyNs_, tNow,
+                                                                      kMaxPresentWaitNs);
             {
                 std::unique_lock lock(lock_);
-                if (stopping_) return;
-                // A generated frame is what goes when the frames behind it pile up.
-                if (!p.real && pending_ > 1) continue;
-                const auto due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(start));
-                frames_.wait_until(lock, due, [this] { return stopping_; });
-                if (stopping_) return;
+                if (stopping_ || flushing_ || targetChanged_) return;
+                // A generated frame is what goes when a newer real frame has already arrived.
+                if (!p.real && pending_ > 0) continue;
+                const auto due =
+                        std::chrono::steady_clock::time_point(std::chrono::nanoseconds(start));
+                frames_.wait_until(lock, due, [this] {
+                    return stopping_ || flushing_ || targetChanged_ || pending_ > 0;
+                });
+                if (stopping_ || flushing_ || targetChanged_) return;
+                if (!p.real && pending_ > 0) continue;
             }
-            std::lock_guard target(targetLock_);
-            if (!present(p)) status_.dropped += p.real ? 1 : 0;
+            ReportSnapshot presentSnap;
+            bool ok = false;
+            {
+                std::lock_guard target(targetLock_);
+                ok = present(p, &presentSnap);
+                if (!ok) status_.dropped += p.real ? 1 : 0;
+            }
+            if (presentSnap.hasVideo || presentSnap.hasKelir) publishReport(presentSnap);
+            // If the target surface timed out or detached, bail out of the remaining presents
+            // immediately so we never stack dequeue timeouts and starve the video decoder.
+            if (!ok) break;
         }
-        std::lock_guard target(targetLock_);
-        report();
+        ReportSnapshot periodicSnap;
+        {
+            std::lock_guard target(targetLock_);
+            collectReportLocked(&periodicSnap);
+        }
+        publishReport(periodicSnap);
     }
 
     bool isBehind(const BufferItem& item, int64_t t0) const {
-        if (item.mIsAutoTimestamp) return false;
-        int64_t t = item.mTimestamp;
-        if (std::abs(t - t0) > kClockFarNs) {
-            t += mediaOffset_;
-            if (std::abs(t - t0) > kClockSlipNs) return false;
-        }
-        return t + kBehindNs < t0;
+        return ffi::framefx_video_clock_is_behind(&clockSync_, item.mTimestamp,
+                                                  item.mIsAutoTimestamp, t0);
     }
 
     // Takes what Pentas asks for and sizes everything by this frame. Holds targetLock_.
-    bool prepare(const BufferItem& item) {
+    bool prepare(const BufferItem& item, ReportSnapshot* snap) {
         const sp<GraphicBuffer>& buffer = item.mGraphicBuffer;
         if (buffer == nullptr || target_ == nullptr) return false;
         const android_dataspace_t dataspace =
                 knownDataspace(item.mDataSpace, static_cast<uint32_t>(buffer->getHeight()));
         if (isHdr(dataspace)) {
-            fail(VideoReason::kHdr);
+            failLocked(VideoReason::kHdr, snap);
             return false;
         }
         android::Rect crop = item.mCrop;
@@ -472,38 +655,39 @@ private:
         // The app's vote for its stream can overwrite ours (last writer wins): if the panel sits
         // below the motion target, say ours again, rarely and at most a few times per stream.
         const int64_t t = now();
-        if (hz_ > 0 && t - lastPanelNs_ >= kPanelCheckNs) {
-            lastPanelNs_ = t;
-            panelHz_ = panelHz();
-            effectiveHz_ = panelHz_ > 0 ? std::min(hz_, panelHz_) : hz_;
-            if (panelHz_ >= hz_) {
-                // The vote holds: a later drop is a new episode with its own retries.
-                voteRetries_ = 0;
-            } else if (panelHz_ > 0 && voteRetries_ < kMaxVoteRetries &&
-                       t - lastVoteNs_ > 1'000'000'000LL) {
-                voteFrameRateLocked(hz_);
-                voteRetries_++;
+        if (hz_ > 0) {
+            // Honor the requested motion target (e.g. 120 Hz) rather than clamping down to a
+            // transient 60 Hz compositor_timing report on TextureView/video surfaces, which would
+            // otherwise trap 30 fps video at 30->60 forever.
+            effectiveHz_ = hz_;
+            if (t - lastPanelNs_ >= kPanelCheckNs) {
+                lastPanelNs_ = t;
+                panelHz_ = panelHz();
+                if (panelHz_ >= hz_) {
+                    voteRetries_ = 0;
+                } else if (panelHz_ > 0 && voteRetries_ < kMaxVoteRetries &&
+                           t - lastVoteNs_ > 1'000'000'000LL) {
+                    voteFrameRateLocked(hz_);
+                    voteRetries_++;
+                }
             }
-        } else if (hz_ == 0) {
+        } else {
             effectiveHz_ = 0;
         }
+        decodedWidth_ = width;
+        decodedHeight_ = height;
         const int turns = turnsOf(item.mTransform);
-        // Query the window once per frame: isMultiplied() and the upscale sizing share it.
         int winWidth = 0;
         int winHeight = 0;
         ANativeWindow* window = target_.get();
         window->query(window, NATIVE_WINDOW_DEFAULT_WIDTH, &winWidth);
         window->query(window, NATIVE_WINDOW_DEFAULT_HEIGHT, &winHeight);
-        const bool multiplied = isMultiplied(width, height, winWidth, winHeight);
         uint32_t outWidth = width;
         uint32_t outHeight = height;
-        bool superres = false;
         if (upscaleOn_ && WindowSizeIsReal(winWidth, winHeight)) {
             int w = winWidth;
             int h = winHeight;
             if ((turns & 1) != 0) std::swap(w, h);
-            // Some apps fix the surface at the video's size and let the display scale it: all
-            // that says is that the video is shown as large as it fits.
             if (static_cast<uint32_t>(w) == decodedWidth_ &&
                 static_cast<uint32_t>(h) == decodedHeight_) {
                 int hint = 0;
@@ -513,84 +697,39 @@ private:
             }
             const auto shownWidth = static_cast<uint32_t>(w);
             const auto shownHeight = static_cast<uint32_t>(h);
-            // Fit the frame's aspect inside the window, so a layout animation that steps the
-            // window's height (2604 -> 2452 -> 2296) all lands on one output size.
             const Extent fitted = FitExtent(width, height, shownWidth, shownHeight);
-            // The window scales the frame anyway: only this much is worth redrawing for. The
-            // filter's frames can outgrow it, and go no further through the chain than it shows.
             if ((fitted.width * 100 >= width * 105 && fitted.height * 100 >= height * 105) ||
                 (fitted.width <= width && fitted.height <= height)) {
                 outWidth = fitted.width;
                 outHeight = fitted.height;
             }
-            superres = status_.frames >= kSuperresAfterFrames &&
-                       superresScale(decodedWidth_, decodedHeight_) > 1 &&
-                       shownWidth * 100 >= decodedWidth_ * 125 &&
-                       shownHeight * 100 >= decodedHeight_ * 125;
         }
-        // Latch the filter: a single transitional frame must not flip it off and on again.
-        if (superres) {
-            superresOffStreak_ = 0;
-            superres_.store(true, std::memory_order_relaxed);
-        } else if (!upscaleOn_) {
-            superresOffStreak_ = 0;
-            superres_.store(false, std::memory_order_relaxed);
-        } else if (superres_.load(std::memory_order_relaxed)) {
-            if (++superresOffStreak_ >= kSuperresOffHysteresis) {
-                superres_.store(false, std::memory_order_relaxed);
-                superresOffStreak_ = 0;
-            }
-        }
-        // Adreno corrupts a UBWC tile that a pass with heavy sampling covers only in part: the
-        // window's buffers are whole tiles, the frame stretched over the few lines more.
-        outWidth = (outWidth + kTileWidth - 1) / kTileWidth * kTileWidth;
-        outHeight = (outHeight + kTileHeight - 1) / kTileHeight * kTileHeight;
+        // Adreno UBWC tile alignment (16x4 for RGBA8888).
+        const ffi::FfiExtent aligned = ffi::framefx_video_align_ubwc_tile(outWidth, outHeight);
+        outWidth = aligned.width;
+        outHeight = aligned.height;
         const bool motion = hz_ > 0;
-        // A window size a layout animation is stepping through is not worth a reallocation:
-        // hold it until it lasts, unless the frame itself changed. Compare against the current
-        // output bounds, not the candidate, or every shrink of a large source looks like input.
         const bool inputChanged = (std::min(width, outWidth_) != width_ ||
                                    std::min(height, outHeight_) != height_ ||
                                    turns != turns_ || motion != chainMotion_ ||
                                    outWidth_ == 0 || outHeight_ == 0);
-        if (!inputChanged && (outWidth != outWidth_ || outHeight != outHeight_)) {
-            if (outWidth == pendingOutWidth_ && outHeight == pendingOutHeight_) {
-                pendingOutFrames_++;
-            } else {
-                pendingOutWidth_ = outWidth;
-                pendingOutHeight_ = outHeight;
-                pendingOutFrames_ = 1;
-            }
-            if (pendingOutFrames_ < kResizeStableFrames) {
-                outWidth = outWidth_;
-                outHeight = outHeight_;
-            } else {
-                pendingOutFrames_ = 0;
-            }
-        } else {
-            pendingOutWidth_ = 0;
-            pendingOutHeight_ = 0;
-            pendingOutFrames_ = 0;
-        }
+        const ffi::FfiExtent debounced = ffi::framefx_video_resize_debounce(
+                &resizeState_, inputChanged, outWidth_, outHeight_, outWidth, outHeight,
+                kResizeStableFrames);
+        outWidth = debounced.width;
+        outHeight = debounced.height;
+
         const uint32_t sceneWidth = std::min(width, outWidth);
         const uint32_t sceneHeight = std::min(height, outHeight);
         if ((sceneWidth != width_ || sceneHeight != height_ || outWidth != outWidth_ ||
              outHeight != outHeight_ || turns != turns_ || motion != chainMotion_) &&
             !resize(sceneWidth, sceneHeight, outWidth, outHeight, turns, motion)) {
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
-        const bool afme = motion && watch_.config().video.afme;
-        if (afme) {
-            takeAfme(outWidth, outHeight);
-        } else if (afmeWanted_) {
-            dropAfme();
-        }
-        afmeWanted_ = afme;
-        afmeOn_ = afme && afmeReady_ && !afmeTooSlow_;
         source_ = sourceFor(buffer, dataspace);
         if (source_ == nullptr) {
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         crop_ = crop;
@@ -602,47 +741,9 @@ private:
         status_.width = static_cast<uint16_t>(outWidth);
         status_.height = static_cast<uint16_t>(outHeight);
         status_.upscaled = outWidth != decodedWidth_ || outHeight != decodedHeight_;
-        status_.superres = multiplied;
+        status_.superres = false;
+        status_.hwOpticalFlow = motion_ != nullptr && motion_->usingHardwareOpticalFlow();
         return true;
-    }
-
-    // Whether this frame is the decoder's own size times what the SR filter multiplies that by.
-    // Otherwise it is what the decoder makes now: a stream can be exactly that much larger than the
-    // last one, and an app that fixes its surface at the video's size moves it along.
-    bool isMultiplied(uint32_t width, uint32_t height, int winWidth, int winHeight) {
-        const uint32_t windowSide = static_cast<uint32_t>(std::max(winWidth, winHeight));
-        const uint32_t scale = superresScale(decodedWidth_, decodedHeight_);
-        if (scale > 1 && superres_.load(std::memory_order_relaxed) &&
-            width == decodedWidth_ * scale && height == decodedHeight_ * scale &&
-            (windowSide == decodedWindowSide_ || windowSide != std::max(width, height))) {
-            return true;
-        }
-        // With the filter off, a frame is the stream: adopt it on frame 0, no lag.
-        if (decodedWidth_ == 0 || decodedHeight_ == 0 ||
-            !superres_.load(std::memory_order_relaxed) ||
-            (width <= decodedWidth_ && height <= decodedHeight_)) {
-            decodedWidth_ = width;
-            decodedHeight_ = height;
-            decodedWindowSide_ = windowSide;
-            candidateFrames_ = 0;
-            return false;
-        }
-        // With the filter on, a larger frame is the filter's output or a window-sized buffer,
-        // not necessarily the stream: it redefines the stream only when it lasts.
-        if (width == candidateWidth_ && height == candidateHeight_) {
-            candidateFrames_++;
-        } else {
-            candidateWidth_ = width;
-            candidateHeight_ = height;
-            candidateFrames_ = 1;
-        }
-        if (candidateFrames_ >= kDecodedStableFrames) {
-            decodedWidth_ = width;
-            decodedHeight_ = height;
-            decodedWindowSide_ = windowSide;
-            candidateFrames_ = 0;
-        }
-        return false;
     }
 
     // The frame at its aspect, as large as fits the display as it is turned now.
@@ -661,21 +762,27 @@ private:
 
     // Draws one frame straight into the window, under its own timestamp. `done` is when the GPU has
     // finished reading the frame.
-    bool draw(const BufferItem& item, sp<Fence>* done) {
+    bool draw(const BufferItem& item, sp<Fence>* done, ReportSnapshot* snap) {
         const Gpu& g = *gpu_;
         ANativeWindow* window = target_.get();
+        if (window == nullptr) return false;
         ANativeWindowBuffer* anb = nullptr;
         int dequeueFence = -1;
         const int dequeued = window->dequeueBuffer(window, &anb, &dequeueFence);
         if (dequeued != 0) {
-            ALOGW_IF(dequeued != -ETIMEDOUT, "video: window dequeue: %d", dequeued);
+            if (isSurfaceAbandoned(dequeued)) {
+                ALOGI("video: target surface abandoned on dequeue (%d), detaching", dequeued);
+                disconnectLocked();
+            } else {
+                ALOGW_IF(dequeued != -ETIMEDOUT, "video: window dequeue: %d", dequeued);
+            }
             return false;
         }
+        DequeuedBuffer dequeuedBuf(window, anb, dequeueFence);
         Output* output = outputFor(GraphicBuffer::from(anb));
         Slot* s = output != nullptr ? beginSlot() : nullptr;
         if (s == nullptr) {
-            window->cancelBuffer(window, anb, dequeueFence);
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         takeIn(s->commands, *source_);
@@ -706,14 +813,14 @@ private:
         giveOut(s->commands, *output);
         int drawn = -1;
         const int sourceFence = item.mFence != nullptr ? item.mFence->dup() : -1;
-        if (!submit(*s, sourceFence, dequeueFence, &drawn)) {
-            window->cancelBuffer(window, anb, -1);
-            fail(VideoReason::kGpu);
+        if (!submit(*s, sourceFence, dequeuedBuf.takeFence(), &drawn)) {
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         *done = drawn >= 0 ? sp<Fence>::make(dup(drawn)) : Fence::NO_FENCE;
-        if (!queue(window, anb, item.mIsAutoTimestamp ? NATIVE_WINDOW_TIMESTAMP_AUTO : item.mTimestamp,
-                   drawn)) {
+        dequeuedBuf.commit();
+        if (!queue(window, anb,
+                   item.mIsAutoTimestamp ? NATIVE_WINDOW_TIMESTAMP_AUTO : item.mTimestamp, drawn)) {
             return false;
         }
         status_.state = VideoState::kRunning;
@@ -725,11 +832,12 @@ private:
 
     // One real frame on its way to being a pair: converted, upscaled and graded into the pair, its
     // motion searched. The presents are planned from what that found.
-    bool analyze(const BufferItem& item, Present presents[kMaxPresents], int* count) {
+    bool analyze(const BufferItem& item, Present presents[kMaxPresents], int* count,
+                 ReportSnapshot* snap) {
         const Gpu& g = *gpu_;
         Slot* s = beginSlot();
         if (s == nullptr) {
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         const VkCommandBuffer cb = s->commands;
@@ -763,17 +871,10 @@ private:
         }
         if (graded) s->stage = stage.serial;
         motion_->record(cb, current_, hasPair_);
-        afmeFrame_ = afmeOn_ && hasPair_ &&
-                afme_->record(cb, history_[1 - current_].view, history_[current_].view);
-        // An engine that comes from another video still holds that video's last frames.
-        if (afmeFrame_ && afmeFresh_) {
-            afmeFresh_ = false;
-            afmeFrame_ = false;
-        }
         const int sourceFence = item.mFence != nullptr ? item.mFence->dup() : -1;
         int drawn = -1;
         if (!submit(*s, sourceFence, -1, &drawn)) {
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         if (drawn >= 0) ::close(drawn);
@@ -784,32 +885,15 @@ private:
         hasPair_ = true;
 
         const int64_t t0 = now();
-        int64_t t = item.mIsAutoTimestamp ? t0 + kMediaLeadNs : item.mTimestamp;
-        // A player that renders under its media time has no clock of ours: time from arrival.
-        if (std::abs(t - t0) > kClockFarNs) {
-            if (std::abs(t + mediaOffset_ - t0) > kClockSlipNs) mediaOffset_ = t0 + kMediaLeadNs - t;
-            t += mediaOffset_;
-        }
+        const int64_t t = ffi::framefx_video_clock_normalize(&clockSync_, item.mTimestamp,
+                                                             item.mIsAutoTimestamp, t0);
         // Pace to what the panel can show: generating for refreshes that never latch is waste.
         const int pacedHz = std::max(1, effectiveHz_ > 0 ? effectiveHz_ : hz_);
-        int64_t period = 1'000'000'000LL / pacedHz;
+        const int64_t period = 1'000'000'000LL / pacedHz;
         const int64_t ahead = std::min(period * 3 / 2, kMaxQueueAheadNs);
-        analysisNs_ = std::max(t0 - frameBegan_, analysisNs_ - analysisNs_ / 8);
-        // AFME has the one frame, halfway. The next real frame starts here once this one has gone,
-        // so a search longer than half the gap would make every such frame late, whatever the delay:
-        // this one goes that much sooner, under the same timestamp.
-        const int64_t half = (t - lastTime_) / 2;
-        earlyNs_ = 0;
-        if (afmeOn_ && half > 0 && half * 2 <= kMaxGapNs) {
-            period = std::max(period, half);
-            earlyNs_ = std::clamp(analysisNs_ + kAfmeMarginNs - half, int64_t{0}, half);
-        }
-        lastTime_ = t;
         // A present's GPU work has to end before the composer latches it.
         readyNs_ = ahead + std::clamp(presentNs_ * 3 / 2, kRenderBudgetNs, kMaxRenderBudgetNs);
-        *count = timeline_.plan(t, t0, cut || (afmeOn_ && !afmeFrame_) ? 0 : period, readyNs_,
-                                smoothness_, presents);
-        if (afmeOn_) judgeAfme(t + timeline_.delay() < t0);
+        *count = timeline_.plan(t, t0, cut ? 0 : period, readyNs_, smoothness_, presents);
         status_.delayUs = static_cast<uint32_t>(timeline_.delay() / 1000);
         status_.state = VideoState::kRunning;
         status_.reason = VideoReason::kNone;
@@ -817,21 +901,8 @@ private:
         return true;
     }
 
-    // Real frames falling behind: Luwes searches for less, and takes over at this size.
-    void judgeAfme(bool late) {
-        afmeLate_ += late ? 1 : 0;
-        if (++afmeJudged_ < kAfmeJudgeFrames) return;
-        if (afmeLate_ * 10 >= afmeJudged_) {
-            ALOGW("video path: AFME left %d of %d real frames late: Luwes at this size", afmeLate_,
-                  afmeJudged_);
-            afmeTooSlow_ = true;
-        }
-        afmeLate_ = 0;
-        afmeJudged_ = 0;
-    }
-
     // One frame of the pair at its phase into the window, under its display time. Holds targetLock_.
-    bool present(const Present& p) {
+    bool present(const Present& p, ReportSnapshot* snap) {
         const Gpu& g = *gpu_;
         if (target_ == nullptr || state() != FRAMEFX_VIDEO_READY || !hasPair_) return false;
         ANativeWindow* window = target_.get();
@@ -839,14 +910,20 @@ private:
         int dequeueFence = -1;
         const int dequeued = window->dequeueBuffer(window, &anb, &dequeueFence);
         if (dequeued != 0) {
-            ALOGW_IF(dequeued != -ETIMEDOUT, "video: window dequeue: %d", dequeued);
+            if (isSurfaceAbandoned(dequeued)) {
+                ALOGI("video: target surface abandoned on present dequeue (%d), detaching",
+                      dequeued);
+                disconnectLocked();
+            } else {
+                ALOGW_IF(dequeued != -ETIMEDOUT, "video: window dequeue: %d", dequeued);
+            }
             return false;
         }
+        DequeuedBuffer dequeuedBuf(window, anb, dequeueFence);
         Output* output = outputFor(GraphicBuffer::from(anb));
         Slot* s = output != nullptr ? beginSlot() : nullptr;
         if (s == nullptr) {
-            window->cancelBuffer(window, anb, dequeueFence);
-            fail(VideoReason::kGpu);
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
         s->present = true;
@@ -857,18 +934,7 @@ private:
                 kelir::vulkan::beginOffscreen(g.device, kelirKey(), g.family, plan,
                                               kelir::Role::kStageB, &stage);
         const VkFramebuffer into = finished ? tempTarget_ : output->framebuffer;
-        if (afmeOn_ && !p.real) {
-            const float params[16] = {
-                    1.0f / static_cast<float>(outWidth_), 1.0f / static_cast<float>(outHeight_),
-                    static_cast<float>(outWidth_), static_cast<float>(outHeight_),
-                    static_cast<float>(outWidth_), static_cast<float>(outHeight_), 0.0f, 0.0f,
-                    1.0f,
-            };
-            Fullscreen(g, s->commands, pass_, into, outWidth_, outHeight_, upscale_, upscalePipe_,
-                       afmeSet_, params);
-        } else {
-            motion_->recordOutput(s->commands, into, current_, p.phase);
-        }
+        motion_->recordOutput(s->commands, into, current_, p.phase);
         if (finished) {
             kelir::vulkan::recordOffscreen(stage, s->commands, temp_.view, output->view,
                                            kelir::Role::kStageB);
@@ -876,11 +942,11 @@ private:
         }
         giveOut(s->commands, *output);
         int drawn = -1;
-        if (!submit(*s, -1, dequeueFence, &drawn)) {
-            window->cancelBuffer(window, anb, -1);
-            fail(VideoReason::kGpu);
+        if (!submit(*s, -1, dequeuedBuf.takeFence(), &drawn)) {
+            failLocked(VideoReason::kGpu, snap);
             return false;
         }
+        dequeuedBuf.commit();
         if (!queue(window, anb, p.when, drawn)) return false;
         presented_++;
         if (!p.real) status_.generated++;
@@ -896,12 +962,20 @@ private:
                 window, static_cast<android_dataspace_t>(
                                 (dataspace_ & ~HAL_DATASPACE_RANGE_MASK) | HAL_DATASPACE_RANGE_FULL));
         const int queued = window->queueBuffer(window, anb, drawn);
-        ALOGW_IF(queued != 0, "video: window queue: %d", queued);
-        return queued == 0;
+        if (queued != 0) {
+            if (isSurfaceAbandoned(queued)) {
+                ALOGI("video: target surface abandoned on queue (%d), detaching", queued);
+                disconnectLocked();
+            } else {
+                ALOGW("video: window queue: %d", queued);
+            }
+            return false;
+        }
+        return true;
     }
 
-    void fail(VideoReason reason) {
-        decline(reason);
+    void failLocked(VideoReason reason, ReportSnapshot* snap) {
+        declineLocked(reason, snap);
         state_.store(FRAMEFX_VIDEO_FAILED, std::memory_order_release);
     }
 
@@ -957,8 +1031,8 @@ private:
         submit.pSignalSemaphores = &s.drawn;
         VkResult result;
         {
-            std::lock_guard queue(g.queueLock);
-            result = g.QueueSubmit(g.queue, 1, &submit, s.fence);
+            std::lock_guard queue(g.queueLocks[queueIndex_]);
+            result = g.QueueSubmit(g.queues[queueIndex_], 1, &submit, s.fence);
         }
         if (result != VK_SUCCESS) {
             ALOGW("video: submit: %d", result);
@@ -1037,16 +1111,17 @@ private:
                 running_ = desired_;
                 hz_ = hz;
             } else if (!compiling_.exchange(true)) {
-                const sp<Proxy> self = sp<Proxy>::fromExisting(this);
-                std::thread([self, signatures, count] {
+                if (compileThread_.joinable()) compileThread_.join();
+                VkDevice device = g.device;
+                compileThread_ = std::thread([this, device, signatures, count] {
                     const int64_t began = now();
                     for (int i = 0; i < count; i++) {
-                        kelir::vulkan::offscreenCompile(self->gpu_->device, kFormat, signatures[i]);
+                        kelir::vulkan::offscreenCompile(device, kFormat, signatures[i]);
                     }
                     ALOGI("video path: a stack's passes compiled in %.0f ms",
                           static_cast<double>(now() - began) / 1e6);
-                    self->compiling_.store(false);
-                }).detach();
+                    compiling_.store(false);
+                });
             }
         }
         // The panel at the rate the frames are laid out for. A surface drawn into the app's own
@@ -1057,8 +1132,7 @@ private:
     }
 
     // One Binder transaction per call (BLASTBufferQueue::setFrameRate commits a transaction), so
-    // only on a change, a stream start, or a rare retry - never per frame. The app votes its own
-    // rate on the same layer, last writer wins, so a motion target above the app's needs ALWAYS.
+    // only on a change, a stream start, or a rare retry - never per frame.
     void voteFrameRateLocked(int hz) {
         if (target_ == nullptr) return;
         target_->setFrameRate(static_cast<float>(hz),
@@ -1129,10 +1203,10 @@ private:
         return false;
     }
 
-    bool retire(Slot& s) {
+    bool retire(Slot& s, uint64_t timeoutNs = kFenceTimeoutNs) {
         if (!s.pending) return true;
         const Gpu& g = *gpu_;
-        if (g.WaitForFences(g.device, 1, &s.fence, VK_TRUE, kFenceTimeoutNs) != VK_SUCCESS) {
+        if (g.WaitForFences(g.device, 1, &s.fence, VK_TRUE, timeoutNs) != VK_SUCCESS) {
             return false;
         }
         g.ResetFences(g.device, 1, &s.fence);
@@ -1155,8 +1229,8 @@ private:
         return true;
     }
 
-    void waitRing() {
-        for (Slot& s : ring_) retire(s);
+    void waitRing(uint64_t timeoutNs = kFenceTimeoutNs) {
+        for (Slot& s : ring_) retire(s, timeoutNs);
     }
 
     VkSwapchainKHR kelirKey() { return reinterpret_cast<VkSwapchainKHR>(this); }
@@ -1186,16 +1260,31 @@ private:
             *framebuffer = MakeFramebuffer(g, pass_, image->view, w, h);
             return *framebuffer != VK_NULL_HANDLE;
         };
-        if (!make(&scene_, &sceneTarget_, width, height)) return false;
+        if (!make(&scene_, &sceneTarget_, width, height)) {
+            freeSized();
+            return false;
+        }
         const bool upscaled = outWidth != width || outHeight != height;
-        if (upscaled && !make(&up_, &upTarget_, outWidth, outHeight)) return false;
+        if (upscaled && !make(&up_, &upTarget_, outWidth, outHeight)) {
+            freeSized();
+            return false;
+        }
         if (motion) {
             for (int p = 0; p < 2; p++) {
-                if (!make(&history_[p], &historyTarget_[p], outWidth, outHeight)) return false;
+                if (!make(&history_[p], &historyTarget_[p], outWidth, outHeight)) {
+                    freeSized();
+                    return false;
+                }
             }
-            if (!make(&temp_, &tempTarget_, outWidth, outHeight)) return false;
+            if (!make(&temp_, &tempTarget_, outWidth, outHeight)) {
+                freeSized();
+                return false;
+            }
             const VkImageView pair[2] = {history_[0].view, history_[1].view};
-            if (!motion_->resize(width, height, scene_.view, pair, outWidth, outHeight)) return false;
+            if (!motion_->resize(width, height, scene_.view, pair, outWidth, outHeight)) {
+                freeSized();
+                return false;
+            }
         }
         const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
         VkDescriptorPoolCreateInfo pool = {};
@@ -1204,9 +1293,15 @@ private:
         pool.maxSets = 2;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &size;
-        if (g.CreateDescriptorPool(g.device, &pool, nullptr, &chainPool_) != VK_SUCCESS) return false;
+        if (g.CreateDescriptorPool(g.device, &pool, nullptr, &chainPool_) != VK_SUCCESS) {
+            freeSized();
+            return false;
+        }
         sceneSet_ = AllocateSet(g, chainPool_, upscaleLayout_);
-        if (sceneSet_ == VK_NULL_HANDLE) return false;
+        if (sceneSet_ == VK_NULL_HANDLE) {
+            freeSized();
+            return false;
+        }
         WriteSet(g, sceneSet_, {Binding{scene_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, linear_}},
                  nullptr);
         kelir::vulkan::onOffscreen(g.device, kelirKey(), kFormat, {outWidth, outHeight}, turns);
@@ -1214,106 +1309,10 @@ private:
         timeline_.reset();
         hasPair_ = false;
         pairPrimed_ = false;
-        afmeAt_ = {};
-        afmeFrame_ = false;
-        // A new stream: the app's vote for it usually lands after ours.
         if (hz_ > 0) {
             voteFrameRateLocked(hz_);
             voteRetries_ = 0;
         }
-        return true;
-    }
-
-    // What the plain copy reads AFME's frame through.
-    // The engine for this output size, once there is one. Luwes's own motion goes on meanwhile, and
-    // wherever AFME says no: frames do not wait for its pipelines. Holds targetLock_.
-    void takeAfme(uint32_t width, uint32_t height) {
-        const std::pair<uint32_t, uint32_t> size(width, height);
-        if (afmeAt_ == size) return;
-        afmeReady_ = false;
-        if (afmeSettling_ != size) {
-            afmeSettling_ = size;
-            afmeSettled_ = 0;
-        }
-        afmeSettled_++;
-        if (afme_ == nullptr || !afme_->sized(width, height)) {
-            std::unique_ptr<AfmeEngine> found;
-            bool refused = false;
-            {
-                std::lock_guard lock(afmeLock_);
-                if (afmeBuilt_ != nullptr && afmeBuilt_->sized(width, height)) {
-                    found = std::move(afmeBuilt_);
-                }
-                refused = afmeRefused_ == size;
-            }
-            if (found == nullptr) {
-                std::lock_guard lock(gIdleAfmeLock);
-                if (gIdleAfme != nullptr && gIdleAfme->sized(width, height)) {
-                    found = std::move(gIdleAfme);
-                }
-            }
-            if (found == nullptr) {
-                // A window often settles on its size a few frames in.
-                if (!refused && afmeSettled_ >= kAfmeSettleFrames &&
-                    !afmeBuilding_.load(std::memory_order_acquire)) {
-                    buildAfme(width, height);
-                }
-                return;
-            }
-            waitRing();
-            afme_ = std::move(found);
-        }
-        afmeAt_ = size;
-        afmeFresh_ = true;
-        afmeTooSlow_ = false;
-        afmeLate_ = 0;
-        afmeJudged_ = 0;
-        afmeReady_ = bindAfme();
-    }
-
-    void buildAfme(uint32_t width, uint32_t height) {
-        afmeBuilding_.store(true, std::memory_order_release);
-        const sp<Proxy> self = sp<Proxy>::fromExisting(this);
-        std::thread([self, width, height] {
-            auto engine = std::make_unique<AfmeEngine>(*self->gpu_);
-            const int64_t began = now();
-            const bool ok = engine->resize(width, height);
-            ALOGI("video path: AFME for %ux%u built in %.0f ms: %s", width, height,
-                  static_cast<double>(now() - began) / 1e6, ok ? "ok" : "refused");
-            {
-                std::lock_guard lock(self->afmeLock_);
-                if (ok) {
-                    self->afmeBuilt_ = std::move(engine);
-                } else {
-                    self->afmeRefused_ = {width, height};
-                }
-            }
-            self->afmeBuilding_.store(false, std::memory_order_release);
-        }).detach();
-    }
-
-    // AFME is off: its images go. Holds targetLock_.
-    void dropAfme() {
-        waitRing();
-        afme_.reset();
-        afmeAt_ = {};
-        afmeReady_ = false;
-        {
-            std::lock_guard lock(afmeLock_);
-            afmeBuilt_.reset();
-        }
-        std::lock_guard lock(gIdleAfmeLock);
-        gIdleAfme.reset();
-    }
-
-    bool bindAfme() {
-        const Gpu& g = *gpu_;
-        if (afmeSet_ != VK_NULL_HANDLE) g.FreeDescriptorSets(g.device, chainPool_, 1, &afmeSet_);
-        afmeSet_ = AllocateSet(g, chainPool_, upscaleLayout_);
-        if (afmeSet_ == VK_NULL_HANDLE) return false;
-        WriteSet(g, afmeSet_,
-                 {Binding{afme_->output(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, linear_}},
-                 nullptr);
         return true;
     }
 
@@ -1335,7 +1334,6 @@ private:
         if (chainPool_ != VK_NULL_HANDLE) g.DestroyDescriptorPool(g.device, chainPool_, nullptr);
         chainPool_ = VK_NULL_HANDLE;
         sceneSet_ = VK_NULL_HANDLE;
-        afmeSet_ = VK_NULL_HANDLE;
     }
 
     // Imports `buffer`'s memory into `image`, dedicated. False leaves what was made for the caller.
@@ -1361,15 +1359,71 @@ private:
                 g.BindImageMemory(g.device, *image, *memory, 0) == VK_SUCCESS;
     }
 
+    void evictSourceByIdLocked(uint64_t bufferId) {
+        if (gpu_ == nullptr) return;
+        const auto it = sources_.find(bufferId);
+        if (it == sources_.end()) return;
+        waitRing(kTeardownFenceTimeoutNs);
+        freeSource(it->second);
+        sources_.erase(it);
+    }
+
+    void drainConsumerLocked() {
+        if (consumer_ == nullptr) return;
+        BufferItem rawItem;
+        while (consumer_->acquireBuffer(&rawItem, 0, false) == android::OK) {
+            const uint64_t bufferId =
+                    rawItem.mGraphicBuffer != nullptr ? rawItem.mGraphicBuffer->getId() : 0;
+            const android::status_t releaseErr =
+                    consumer_->releaseBuffer(rawItem, rawItem.mFence);
+            if (releaseErr == android::IGraphicBufferConsumer::STALE_BUFFER_SLOT &&
+                bufferId != 0) {
+                evictSourceByIdLocked(bufferId);
+            }
+            status_.dropped++;
+        }
+    }
+
+    void evictLruSource() {
+        if (sources_.empty()) return;
+        waitRing(kTeardownFenceTimeoutNs);
+        auto oldest = sources_.begin();
+        for (auto it = sources_.begin(); it != sources_.end(); ++it) {
+            if (it->second.lastUsed < oldest->second.lastUsed) oldest = it;
+        }
+        freeSource(oldest->second);
+        sources_.erase(oldest);
+    }
+
+    void evictLruOutput() {
+        if (outputs_.empty()) return;
+        const Gpu& g = *gpu_;
+        waitRing(kTeardownFenceTimeoutNs);
+        if (hasKelirTarget_) {
+            kelir::vulkan::destroySwapchain(g.device, kelirKey());
+            kelir::vulkan::onOffscreen(g.device, kelirKey(), kFormat, {outWidth_, outHeight_},
+                                       turns_);
+        }
+        auto oldest = outputs_.begin();
+        for (auto it = outputs_.begin(); it != outputs_.end(); ++it) {
+            if (it->second.lastUsed < oldest->second.lastUsed) oldest = it;
+        }
+        freeOutput(oldest->second);
+        outputs_.erase(oldest);
+    }
+
     Source* sourceFor(const sp<GraphicBuffer>& buffer, android_dataspace_t dataspace) {
         const Gpu& g = *gpu_;
         const auto found = sources_.find(buffer->getId());
+        if (found != sources_.end() && streamDataspace_ == dataspace) {
+            found->second.lastUsed = ++useTick_;
+            return &found->second;
+        }
         VkAndroidHardwareBufferFormatPropertiesANDROID format = {};
         format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
         VkAndroidHardwareBufferPropertiesANDROID properties = {};
         properties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
         properties.pNext = &format;
-        if (found != sources_.end() && streamDataspace_ == dataspace) return &found->second;
         if (g.GetAndroidHardwareBufferPropertiesANDROID(g.device, buffer->toAHardwareBuffer(),
                                                         &properties) != VK_SUCCESS) {
             return nullptr;
@@ -1380,15 +1434,15 @@ private:
             return nullptr;
         }
         const auto again = sources_.find(buffer->getId());
-        if (again != sources_.end()) return &again->second;
-        if (sources_.size() >= kMaxSources) {
-            waitRing();
-            for (auto& [id, s] : sources_) freeSource(s);
-            sources_.clear();
+        if (again != sources_.end()) {
+            again->second.lastUsed = ++useTick_;
+            return &again->second;
         }
+        if (sources_.size() >= kMaxSources) evictLruSource();
 
         Source s;
         s.buffer = buffer;
+        s.lastUsed = ++useTick_;
         VkExternalFormatANDROID external = {};
         external.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
         external.externalFormat = format.format == VK_FORMAT_UNDEFINED ? format.externalFormat : 0;
@@ -1468,6 +1522,7 @@ private:
         const VkFilter filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         create.chromaFilter = filter;
         if (g.CreateSamplerYcbcrConversion(g.device, &create, nullptr, &conversion_) != VK_SUCCESS) {
+            freeConversion();
             return false;
         }
         VkSamplerYcbcrConversionInfo convert = {};
@@ -1479,7 +1534,10 @@ private:
         sampler.magFilter = sampler.minFilter = filter;
         sampler.addressModeU = sampler.addressModeV = sampler.addressModeW =
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        if (g.CreateSampler(g.device, &sampler, nullptr, &sampler_) != VK_SUCCESS) return false;
+        if (g.CreateSampler(g.device, &sampler, nullptr, &sampler_) != VK_SUCCESS) {
+            freeConversion();
+            return false;
+        }
         VkDescriptorSetLayoutBinding binding = {};
         binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         binding.descriptorCount = 1;
@@ -1490,10 +1548,14 @@ private:
         set.bindingCount = 1;
         set.pBindings = &binding;
         if (g.CreateDescriptorSetLayout(g.device, &set, nullptr, &setLayout_) != VK_SUCCESS) {
+            freeConversion();
             return false;
         }
         layout_ = MakePipelineLayout(g, setLayout_);
-        if (layout_ == VK_NULL_HANDLE) return false;
+        if (layout_ == VK_NULL_HANDLE) {
+            freeConversion();
+            return false;
+        }
         // A multi-planar view can take several descriptors of the pool per set.
         const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                            3 * static_cast<uint32_t>(kMaxSources)};
@@ -1503,9 +1565,15 @@ private:
         pool.maxSets = kMaxSources;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &size;
-        if (g.CreateDescriptorPool(g.device, &pool, nullptr, &pool_) != VK_SUCCESS) return false;
+        if (g.CreateDescriptorPool(g.device, &pool, nullptr, &pool_) != VK_SUCCESS) {
+            freeConversion();
+            return false;
+        }
         pipeline_ = MakeFullscreen(g, vertex_, fragment_, layout_, pass_);
-        if (pipeline_ == VK_NULL_HANDLE) return false;
+        if (pipeline_ == VK_NULL_HANDLE) {
+            freeConversion();
+            return false;
+        }
         streamFormat_ = format.externalFormat;
         streamVkFormat_ = format.format;
         streamDataspace_ = dataspace;
@@ -1518,16 +1586,11 @@ private:
     Output* outputFor(const sp<GraphicBuffer>& buffer) {
         const Gpu& g = *gpu_;
         const auto found = outputs_.find(buffer->getId());
-        if (found != outputs_.end()) return &found->second;
-        if (outputs_.size() >= kMaxOutputs) {
-            // The window's buffers came and went: Kelir keeps framebuffers over their views.
-            waitRing();
-            kelir::vulkan::destroySwapchain(g.device, kelirKey());
-            kelir::vulkan::onOffscreen(g.device, kelirKey(), kFormat, {outWidth_, outHeight_},
-                                       turns_);
-            for (auto& [id, o] : outputs_) freeOutput(o);
-            outputs_.clear();
+        if (found != outputs_.end()) {
+            found->second.lastUsed = ++useTick_;
+            return &found->second;
         }
+        if (outputs_.size() >= kMaxOutputs) evictLruOutput();
         VkAndroidHardwareBufferFormatPropertiesANDROID format = {};
         format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
         VkAndroidHardwareBufferPropertiesANDROID properties = {};
@@ -1539,6 +1602,7 @@ private:
         }
         Output o;
         o.buffer = buffer;
+        o.lastUsed = ++useTick_;
         VkExternalMemoryImageCreateInfo memory = {};
         memory.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         memory.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
@@ -1614,13 +1678,8 @@ private:
 
     void destroy() {
         const Gpu& g = *gpu_;
-        // A plan compile may still be on another thread; it holds this object and touches none of
-        // what goes here.
-        waitRing();
-        if (afme_ != nullptr) {
-            std::lock_guard lock(gIdleAfmeLock);
-            gIdleAfme = std::move(afme_);
-        }
+        if (compileThread_.joinable()) compileThread_.join();
+        waitRing(kTeardownFenceTimeoutNs);
         motion_.reset();
         freeSized();
         for (auto& [id, s] : sources_) freeSource(s);
@@ -1646,7 +1705,7 @@ private:
         if (pass_ != VK_NULL_HANDLE) g.DestroyRenderPass(g.device, pass_, nullptr);
     }
 
-    void report() {
+    void collectReportLocked(ReportSnapshot* snap) {
         const int64_t t = now();
         if (reportedAt_ == 0) {
             reportedAt_ = t;
@@ -1662,36 +1721,39 @@ private:
         status_.presentedFps = static_cast<float>(presented_ - reportedPresents_) / seconds;
         if (frames > 0) status_.gpuNs = static_cast<uint32_t>(gpuTotalNs_ / frames);
         status_.appliedRevision = running_ != nullptr ? running_->revision : 0;
+        status_.superres = false;
         reportedAt_ = t;
         reportedFrames_ = status_.frames;
         reportedPresents_ = presented_;
         gpuTotalNs_ = 0;
-        Engine::get().reportVideo(status_);
+        snap->hasVideo = true;
+        snap->video = status_;
         if (running_ == nullptr || running_->empty()) return;
-        KelirTargetStatus k;
-        k.state = KelirState::kRunning;
-        k.api = Api::kVulkan;
-        k.width = status_.width;
-        k.height = status_.height;
-        k.rotation = static_cast<uint8_t>(turns_);
-        k.path = KelirPath::kVulkan;
-        k.signature = kelir::vulkan::offscreenSignature(*running_, kelir::Role::kFull);
-        k.gpuNs = status_.gpuNs;
-        Engine::get().reportKelir(k);
+        snap->hasKelir = true;
+        snap->kelir = KelirTargetStatus{};
+        snap->kelir.state = KelirState::kRunning;
+        snap->kelir.api = Api::kVulkan;
+        snap->kelir.width = status_.width;
+        snap->kelir.height = status_.height;
+        snap->kelir.rotation = static_cast<uint8_t>(turns_);
+        snap->kelir.path = KelirPath::kVulkan;
+        snap->kelir.signature = kelir::vulkan::offscreenSignature(*running_, kelir::Role::kFull);
+        snap->kelir.gpuNs = status_.gpuNs;
     }
 
     void disconnectLocked() {
         if (target_ == nullptr) return;
-        // The window's buffers belong to that connection.
-        if (state() == FRAMEFX_VIDEO_READY) {
-            waitRing();
+        // The window's buffers belong to that connection; release cached imports cleanly.
+        if (gpu_ != nullptr) {
+            waitRing(kTeardownFenceTimeoutNs);
             if (hasKelirTarget_) {
                 kelir::vulkan::destroySwapchain(gpu_->device, kelirKey());
-                // No offscreen target for a size nobody shows: resize() makes the next one.
                 hasKelirTarget_ = false;
             }
             for (auto& [id, o] : outputs_) freeOutput(o);
             outputs_.clear();
+            for (auto& [id, s] : sources_) freeSource(s);
+            sources_.clear();
         }
         if (votedHz_ != 0) {
             voteFrameRateLocked(0);
@@ -1699,45 +1761,45 @@ private:
         target_->setDequeueTimeout(-1);
         native_window_api_disconnect(target_.get(), NATIVE_WINDOW_API_MEDIA);
         target_.clear();
-        // The next window starts fresh: nothing of this one's size or filter state.
+        targetId_ = 0;
         decodedWidth_ = 0;
         decodedHeight_ = 0;
-        decodedWindowSide_ = 0;
         outWidth_ = 0;
         outHeight_ = 0;
-        pendingOutWidth_ = 0;
-        pendingOutHeight_ = 0;
-        pendingOutFrames_ = 0;
-        candidateWidth_ = 0;
-        candidateHeight_ = 0;
-        candidateFrames_ = 0;
-        superresOffStreak_ = 0;
-        superres_.store(false, std::memory_order_relaxed);
+        resizeState_ = {};
+        clockSync_ = {};
+        timeline_.reset();
+        hasPair_ = false;
+        pairPrimed_ = false;
         effectiveHz_ = 0;
         panelHz_ = 0;
         voteRetries_ = 0;
         timestampsEnabled_ = false;
     }
 
+    const uint64_t proxyId_;
     sp<BufferItemConsumer> consumer_;
     sp<Surface> input_;
     std::thread worker_;
+    std::thread compileThread_;
     std::atomic<int32_t> state_{FRAMEFX_VIDEO_WARMING};
 
     // Never held across a frame, so the decoder's queue never waits on the GPU.
     std::mutex lock_;
     std::condition_variable frames_;
-    // Frames wait for the window only until the first attach. After that nothing may hold the
-    // decoder back: without a window its frames go.
     bool open_ = false;
     bool stopping_ = false;
+    bool flushing_ = false;
+    bool targetChanged_ = false;
     int pending_ = 0;
 
     // Held across a frame, so a window changes between frames. Covers everything below.
     std::mutex targetLock_;
     sp<Surface> target_;
+    uint64_t targetId_ = 0;
 
     const Gpu* gpu_ = nullptr;
+    uint32_t queueIndex_ = 0;
     VkRenderPass pass_ = VK_NULL_HANDLE;
     VkShaderModule vertex_ = VK_NULL_HANDLE;
     VkShaderModule fragment_ = VK_NULL_HANDLE;
@@ -1762,6 +1824,7 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, Source> sources_;
+    uint64_t useTick_ = 0;
 
     // This frame.
     Source* source_ = nullptr;
@@ -1773,19 +1836,11 @@ private:
     // The frame's size and what it goes through. The scene is no larger than what is shown.
     uint32_t decodedWidth_ = 0;
     uint32_t decodedHeight_ = 0;
-    uint32_t decodedWindowSide_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t outWidth_ = 0;
     uint32_t outHeight_ = 0;
-    // A pending window size, and a pending stream size, each waiting to last.
-    uint32_t pendingOutWidth_ = 0;
-    uint32_t pendingOutHeight_ = 0;
-    uint32_t pendingOutFrames_ = 0;
-    uint32_t candidateWidth_ = 0;
-    uint32_t candidateHeight_ = 0;
-    uint32_t candidateFrames_ = 0;
-    uint32_t superresOffStreak_ = 0;
+    ffi::FfiResizeState resizeState_ = {};
     int turns_ = 0;
     bool chainMotion_ = false;
     Image scene_;  // the frame as RGB
@@ -1807,30 +1862,10 @@ private:
     bool hasPair_ = false;
     bool pairPrimed_ = false;
     Timeline timeline_;
-    std::unique_ptr<AfmeEngine> afme_;
-    std::pair<uint32_t, uint32_t> afmeAt_;  // the size afme_ is bound at
-    std::pair<uint32_t, uint32_t> afmeSettling_;
-    int afmeSettled_ = 0;
-    std::atomic<bool> afmeBuilding_{false};
-    std::mutex afmeLock_;
-    std::unique_ptr<AfmeEngine> afmeBuilt_;  // guarded by afmeLock_
-    std::pair<uint32_t, uint32_t> afmeRefused_;  // guarded by afmeLock_
-    bool afmeWanted_ = false;
-    bool afmeFresh_ = false;
-    bool afmeTooSlow_ = false;
-    int afmeLate_ = 0;
-    int afmeJudged_ = 0;
     int64_t frameBegan_ = 0;
-    int64_t analysisNs_ = 0;
-    int64_t earlyNs_ = 0;
-    VkDescriptorSet afmeSet_ = VK_NULL_HANDLE;
-    bool afmeReady_ = false;
-    bool afmeOn_ = false;
-    bool afmeFrame_ = false;  // this real frame's pair went through it
-    int64_t lastTime_ = 0;
     int64_t readyNs_ = 0;
     int64_t presentNs_ = 0;
-    int64_t mediaOffset_ = 0;
+    ffi::FfiClockSync clockSync_ = {};
 
     Engine::Watch watch_;
     std::shared_ptr<const kelir::Plan> desired_;
@@ -1844,7 +1879,6 @@ private:
     int64_t lastPanelNs_ = 0;
     bool timestampsEnabled_ = false;
     bool upscaleOn_ = false;
-    std::atomic<bool> superres_{false};
     float smoothness_ = 1.0f;
     std::atomic<bool> compiling_{false};
 
@@ -1875,9 +1909,29 @@ std::mutex gSpareLock;
 Proxy* gSpare = nullptr;
 
 framefx_video* open() {
-    std::lock_guard lock(gSpareLock);
-    Proxy* proxy = gSpare != nullptr ? gSpare : makeProxy();
-    gSpare = proxy->state() != FRAMEFX_VIDEO_FAILED ? makeProxy() : nullptr;
+    Proxy* proxy = nullptr;
+    {
+        std::lock_guard lock(gSpareLock);
+        proxy = gSpare;
+        gSpare = nullptr;
+    }
+    if (proxy == nullptr) proxy = makeProxy();
+    if (proxy->state() != FRAMEFX_VIDEO_FAILED) {
+        Proxy* nextSpare = makeProxy();
+        Proxy* discard = nullptr;
+        {
+            std::lock_guard lock(gSpareLock);
+            if (gSpare == nullptr) {
+                gSpare = nextSpare;
+            } else {
+                discard = nextSpare;
+            }
+        }
+        if (discard != nullptr) {
+            discard->close();
+            discard->decStrong(reinterpret_cast<void*>(makeProxy));
+        }
+    }
     return reinterpret_cast<framefx_video*>(proxy);
 }
 
@@ -1888,6 +1942,8 @@ ANativeWindow* input(framefx_video* video) { return from(video)->input(); }
 int32_t attach(framefx_video* video, ANativeWindow* target) { return from(video)->attach(target); }
 
 void detach(framefx_video* video) { from(video)->detach(); }
+
+void flush(framefx_video* video) { from(video)->flush(); }
 
 void close(framefx_video* video) {
     Proxy* proxy = from(video);
@@ -1905,6 +1961,7 @@ const framefx_video_api kApi = {
         .detach = detach,
         .close = close,
         .superres = superres,
+        .flush = flush,
 };
 
 }  // namespace

@@ -21,6 +21,61 @@ bool EngagementGate::check(int64_t now) {
     return engaged_;
 }
 
+void DynamicModeGovernor::reset(Mode initial) {
+    state_ = initial == Mode::kExtrapolate ? State::kExtrap : State::kInterp;
+    pendingCut_ = false;
+    spikeStreak_ = 0;
+    lowFpsStreak_ = 0;
+    stableStreak_ = 0;
+}
+
+DynamicModeGovernor::Output DynamicModeGovernor::step(int64_t intervalNs, float smoothedMs) {
+    const float ms = intervalNs > 0 ? static_cast<float>(intervalNs) / 1e6f : smoothedMs;
+    const float avgMs = smoothedMs > 0.0f ? smoothedMs : ms;
+    const float realFps = avgMs > 0.0f ? 1000.0f / avgMs : 60.0f;
+    const bool cut = pendingCut_;
+    pendingCut_ = false;
+
+    const bool severeSpike = ms > 50.0f;
+    const bool moderateSpike = avgMs > 0.0f && ms > avgMs * 1.45f && ms > 28.0f;
+    const bool lowFps = realFps < 35.0f;
+    const bool stableHigh = realFps >= 40.0f && !cut && !severeSpike && !moderateSpike;
+
+    spikeStreak_ = moderateSpike ? (spikeStreak_ + 1) : 0;
+    lowFpsStreak_ = lowFps ? (lowFpsStreak_ + 1) : 0;
+    stableStreak_ = stableHigh ? (stableStreak_ + 1) : 0;
+
+    switch (state_) {
+        case State::kInterp:
+            if (cut || severeSpike || spikeStreak_ >= 3 || lowFpsStreak_ >= 8) {
+                state_ = State::kDrainingToExtrap;
+                stableStreak_ = 0;
+                return {Mode::kExtrapolate, false};
+            }
+            return {Mode::kInterpolate, true};
+        case State::kDrainingToExtrap:
+            state_ = State::kExtrap;
+            return {Mode::kExtrapolate, true};
+        case State::kExtrap:
+            if (stableStreak_ >= 24) {
+                state_ = State::kPrimingToInterp;
+                spikeStreak_ = 0;
+                lowFpsStreak_ = 0;
+                return {Mode::kInterpolate, false};
+            }
+            return {Mode::kExtrapolate, true};
+        case State::kPrimingToInterp:
+            if (cut || severeSpike || moderateSpike || lowFps) {
+                state_ = State::kExtrap;
+                stableStreak_ = 0;
+                return {Mode::kExtrapolate, true};
+            }
+            state_ = State::kInterp;
+            return {Mode::kInterpolate, true};
+    }
+    return {Mode::kInterpolate, true};
+}
+
 Target::Decision Target::begin(const Frame& frame, const LuwesSettings& luwes) {
     Decision d;
     if (frame.width != width_ || frame.height != height_ || frame.transform != transform_) {
@@ -36,22 +91,47 @@ Target::Decision Target::begin(const Frame& frame, const LuwesSettings& luwes) {
         d.releaseLuwes = true;
         history_ = false;
         pacer_.reset();
+        governor_.reset();
     }
     luwesOn_ = luwes.on();
+    const int64_t intervalNs =
+            (lastFrameNow_ > 0 && frame.now > lastFrameNow_) ? (frame.now - lastFrameNow_) : 0;
+    lastFrameNow_ = frame.now;
     if (!luwesOn_ || !engaged) {
         pacer_.pass(frame.now);
         history_ = false;
+        d.activeMode = luwes.mode == Mode::kDynamic ? Mode::kInterpolate : luwes.mode;
         return d;
     }
+    if (luwes.mode != lastConfiguredMode_) {
+        lastConfiguredMode_ = luwes.mode;
+        if (luwes.mode == Mode::kDynamic) governor_.reset(Mode::kInterpolate);
+    }
     d.process = true;
-    d.plan = pacer_.begin(frame.now, luwes.multiplier, frame.refreshNs);
-    d.generate = history_ && d.plan.multiplier > 1;
+    luwes::Pacer::Request req;
+    req.multiplier = luwes.multiplier;
+    req.pacing = luwes.pacing;
+    req.targetFps = luwes.targetFps;
+    req.capReal = luwes.capReal;
+    d.plan = pacer_.begin(frame.now, req, frame.refreshNs);
+    bool allowGen = true;
+    if (luwes.mode == Mode::kDynamic) {
+        const auto gov = governor_.step(intervalNs, pacer_.intervalMs());
+        d.activeMode = gov.activeMode;
+        allowGen = gov.allowGenerate;
+    } else {
+        d.activeMode = luwes.mode;
+    }
+    d.generate = history_ && allowGen && d.plan.multiplier > 1;
     return d;
 }
 
 void Target::inherit(const Target& old) {
     gate_ = old.gate_;
     pacer_ = old.pacer_;
+    governor_ = old.governor_;
+    lastFrameNow_ = old.lastFrameNow_;
+    lastConfiguredMode_ = old.lastConfiguredMode_;
     luwesOn_ = old.luwesOn_;
 }
 

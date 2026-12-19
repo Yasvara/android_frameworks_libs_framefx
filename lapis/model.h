@@ -81,22 +81,6 @@ struct Constants {
     std::vector<float> values;
 };
 
-// One draw as Hide HUD labels it (lapis/rust/src/hud/mod.rs HudDraw, field for field), while it
-// captures. Bits in lapis/hud.h.
-struct HudDraw {
-    uint64_t pipeline = 0;
-    uint32_t index = 0;     // in its pass, counting every draw
-    uint32_t elements = 0;  // vertices or indices; 0 indirect
-    uint32_t instances = 0;
-    uint32_t shader = 0;    // fragment shader hash
-    uint16_t state = 0;
-    uint8_t textures = 0;
-    uint8_t scissor = 255;  // scissor area over the pass's, 0..255
-    uint8_t vertex = 0;
-    uint8_t pad[3] = {};
-};
-static_assert(sizeof(HudDraw) == 32);
-
 struct Pass {
     bool dynamic = false;  // vkCmdBeginRendering
     uint64_t renderPass = 0;  // the VkRenderPass it began, when not dynamic
@@ -150,11 +134,6 @@ struct Pass {
     };
     static constexpr size_t kMaxTiles = 8;
     std::vector<Tile> tiles;
-    // While Hide HUD captures: the pass's shape as its skips are keyed, its draws, and the
-    // uniform bytes of the draws sampled for their camera.
-    uint64_t hudKey = 0;
-    std::vector<HudDraw> hudDraws;
-    std::vector<Constants> hudConstants;
 
     bool writes(ImageId id) const {
         if (hasDepth && depth.image == id) return true;

@@ -52,5 +52,11 @@ TEST(Shaders, MotionComputeDeclaresEveryBindingTheLayoutWrites) {
     EXPECT_EQ(bindings, (std::set<uint32_t>{0, 1, 2, 3, 4, 5, 6}));
 }
 
+TEST(Shaders, OfRefineComputeDeclaresEveryBindingTheLayoutWrites) {
+    const std::set<uint32_t> bindings =
+            SetZeroBindings(spirv::kOfRefineComp, sizeof(spirv::kOfRefineComp) / sizeof(uint32_t));
+    EXPECT_EQ(bindings, (std::set<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+}
+
 }  // namespace
 }  // namespace framefx::luwes

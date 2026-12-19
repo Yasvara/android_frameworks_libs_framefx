@@ -495,6 +495,106 @@ DeviceRequest::DeviceRequest(const framefx_vk_instance& in, VkPhysicalDevice phy
         granted_.pipelineFeedback = offer(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
     }
 
+    // Clean-room Adreno hardware VK_NV_optical_flow (game & video AFME).
+    const auto* ownOf = reinterpret_cast<const VkPhysicalDeviceOpticalFlowFeaturesNV*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV));
+    if (ownOf != nullptr) {
+        granted_.opticalFlow = ownOf->opticalFlow == VK_TRUE;
+    } else if (supports(VK_NV_OPTICAL_FLOW_EXTENSION_NAME) && in.get_features2 != nullptr) {
+        VkPhysicalDeviceOpticalFlowFeaturesNV has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.opticalFlow == VK_TRUE) {
+            opticalFlow_ = {};
+            opticalFlow_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV;
+            opticalFlow_.opticalFlow = VK_TRUE;
+            opticalFlow_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &opticalFlow_;
+            enable(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+            granted_.opticalFlow = true;
+        }
+    }
+
+    // Adreno wave-64 subgroup size control for compute shaders (motion.comp, of_refine.comp, splat.comp).
+    const auto* ownSub = reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeaturesEXT*>(
+            find(asked.pNext,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT));
+    if (ownSub != nullptr) {
+        granted_.subgroupControl = ownSub->subgroupSizeControl == VK_TRUE;
+    } else if (supports(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) &&
+               in.get_features2 != nullptr &&
+               find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) ==
+                       nullptr) {
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.subgroupSizeControl == VK_TRUE) {
+            subgroupControl_ = {};
+            subgroupControl_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+            subgroupControl_.subgroupSizeControl = VK_TRUE;
+            subgroupControl_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &subgroupControl_;
+            enable(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            granted_.subgroupControl = true;
+        }
+    }
+
+    // Adreno hardware Catmull-Rom bicubic sampling in texture processor (zero ALU cost).
+    const auto* ownCubic = reinterpret_cast<const VkPhysicalDeviceCubicWeightsFeaturesQCOM*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUBIC_WEIGHTS_FEATURES_QCOM));
+    if (ownCubic != nullptr) {
+        granted_.cubicWeights = ownCubic->selectableCubicWeights == VK_TRUE;
+    } else if (supports(VK_QCOM_FILTER_CUBIC_WEIGHTS_EXTENSION_NAME) &&
+               supports(VK_EXT_FILTER_CUBIC_EXTENSION_NAME) && in.get_features2 != nullptr) {
+        VkPhysicalDeviceCubicWeightsFeaturesQCOM has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUBIC_WEIGHTS_FEATURES_QCOM;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.selectableCubicWeights == VK_TRUE) {
+            cubicWeights_ = {};
+            cubicWeights_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUBIC_WEIGHTS_FEATURES_QCOM;
+            cubicWeights_.selectableCubicWeights = VK_TRUE;
+            cubicWeights_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &cubicWeights_;
+            enable(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+            enable(VK_QCOM_FILTER_CUBIC_WEIGHTS_EXTENSION_NAME);
+            granted_.cubicWeights = true;
+        }
+    }
+
+    // Adreno GMEM tile properties & store-op none (skip redundant GMEM->DDR writeback).
+    const auto* ownTile = reinterpret_cast<const VkPhysicalDeviceTilePropertiesFeaturesQCOM*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM));
+    if (ownTile != nullptr) {
+        granted_.tileProperties = ownTile->tileProperties == VK_TRUE;
+    } else if (supports(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) && in.get_features2 != nullptr) {
+        VkPhysicalDeviceTilePropertiesFeaturesQCOM has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.tileProperties == VK_TRUE) {
+            tileProperties_ = {};
+            tileProperties_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM;
+            tileProperties_.tileProperties = VK_TRUE;
+            tileProperties_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &tileProperties_;
+            enable(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+            granted_.tileProperties = true;
+        }
+    }
+    granted_.storeOpNone = offer(VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+
     info_.enabledExtensionCount = static_cast<uint32_t>(extensions_.size());
     info_.ppEnabledExtensionNames = extensions_.data();
 }

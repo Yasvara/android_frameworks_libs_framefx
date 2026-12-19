@@ -125,8 +125,6 @@ struct Taps {
     bool held = false;
     // `scene` is a copy with x and y swapped; depth is still as the game stored it.
     bool turned = false;
-    // Hide HUD skipped the HUD's draws in this frame: the presented image has no HUD to take off.
-    bool hudSkipped = false;
 };
 
 // What the frame the game just presented on `swapchain` offers, while Lapis is engaged there.
@@ -167,11 +165,6 @@ struct Calls {
     uint32_t execute = 0;
 };
 Calls calls();
-
-// The survey's `hud` word, at present: a line per draw of step `step` of `frame` with its label
-// and features, and the frame's summary; nothing unless Hide HUD labelled that frame.
-std::vector<std::string> hudSurveyLines(const Frame& frame, size_t step);
-std::string hudSurveySummary(const Frame& frame);
 
 // Every host mapping the game holds, with its memory type, while the mappings cannot go away.
 void forEachMapping(const std::function<void(const uint8_t* data, size_t size, uint32_t type)>& fn);

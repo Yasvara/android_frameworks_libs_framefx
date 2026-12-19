@@ -38,7 +38,22 @@ namespace framefx {
 namespace {
 
 const char* modeName(Mode mode) {
-    return mode == Mode::kInterpolate ? "interpolate" : "extrapolate";
+    switch (mode) {
+        case Mode::kInterpolate: return "interpolate";
+        case Mode::kDynamic: return "dynamic";
+        case Mode::kExtrapolate: return "extrapolate";
+    }
+    return "extrapolate";
+}
+
+int videoStateRank(VideoState state) {
+    switch (state) {
+        case VideoState::kRunning: return 3;
+        case VideoState::kWaiting: return 2;
+        case VideoState::kDeclined: return 1;
+        case VideoState::kOff: return 0;
+    }
+    return 0;
 }
 
 // The editor's readouts of a plan: the swatch after the whole colour band and each colour node's
@@ -318,10 +333,18 @@ void Engine::publish(const uint8_t* snapshot) {
         std::lock_guard lock(lock_);
         if (config_.luwes != next.luwes) {
             if (next.luwes.on()) {
-                ALOGI("%s: luwes %dx %s, HUD protection %s, %s motion", package_.c_str(),
-                      next.luwes.multiplier, modeName(next.luwes.mode),
-                      next.luwes.hudProtection ? "on" : "off",
-                      next.luwes.ownEngine ? "own" : "AFME");
+                if (next.luwes.pacing == PacingMode::kTargetFps) {
+                    ALOGI("%s: luwes target %d fps%s %s, HUD protection %s, %s motion",
+                          package_.c_str(), next.luwes.targetFps,
+                          next.luwes.capReal ? " (capped)" : "", modeName(next.luwes.mode),
+                          next.luwes.hudProtection ? "on" : "off",
+                          next.luwes.ownEngine ? "own" : "AFME");
+                } else {
+                    ALOGI("%s: luwes %dx %s, HUD protection %s, %s motion", package_.c_str(),
+                          next.luwes.multiplier, modeName(next.luwes.mode),
+                          next.luwes.hudProtection ? "on" : "off",
+                          next.luwes.ownEngine ? "own" : "AFME");
+                }
             } else {
                 ALOGI("%s: luwes off", package_.c_str());
             }
@@ -380,13 +403,7 @@ void Engine::reportLapis(const LapisStatus& s) {
     status_.writeLapis(s);
 }
 
-void Engine::reportVideo(const VideoStatus& s) {
-    std::lock_guard lock(statusLock_);
-    status_.writeVideo(s);
-}
-
-void Engine::reportKelir(const KelirTargetStatus& t) {
-    std::lock_guard lock(statusLock_);
+void Engine::writeKelirLocked(const KelirTargetStatus& t) {
     if (t == kelirTarget_) return;
     kelirTarget_ = t;
     KelirStatus& s = kelirStatus_;
@@ -401,6 +418,78 @@ void Engine::reportKelir(const KelirTargetStatus& t) {
     s.signature = t.signature;
     s.gpuNs = t.gpuNs;
     status_.writeKelir(s);
+}
+
+void Engine::arbitrateVideoLocked() {
+    const uint64_t prevWinner = activeVideoProxy_;
+    uint64_t bestId = 0;
+    const VideoSlot* best = nullptr;
+    for (const auto& [id, slot] : videoSlots_) {
+        if (best == nullptr) {
+            bestId = id;
+            best = &slot;
+            continue;
+        }
+        const int rank = videoStateRank(slot.status.state);
+        const int bestRank = videoStateRank(best->status.state);
+        if (rank != bestRank) {
+            if (rank > bestRank) {
+                bestId = id;
+                best = &slot;
+            }
+        } else if (slot.status.frames != best->status.frames) {
+            if (slot.status.frames > best->status.frames) {
+                bestId = id;
+                best = &slot;
+            }
+        } else if (slot.status.fps != best->status.fps) {
+            if (slot.status.fps > best->status.fps) {
+                bestId = id;
+                best = &slot;
+            }
+        } else if (slot.seq > best->seq) {
+            bestId = id;
+            best = &slot;
+        }
+    }
+    activeVideoProxy_ = best != nullptr ? bestId : 0;
+    const VideoStatus chosen = best != nullptr ? best->status : VideoStatus{};
+    if (!hasVideoStatus_ || chosen != videoStatus_) {
+        videoStatus_ = chosen;
+        hasVideoStatus_ = true;
+        status_.writeVideo(chosen);
+    }
+    if (activeVideoProxy_ != prevWinner) {
+        auto kit = videoKelirTargets_.find(activeVideoProxy_);
+        if (kit != videoKelirTargets_.end()) writeKelirLocked(kit->second);
+    }
+}
+
+void Engine::reportVideo(const VideoStatus& s) { reportVideo(0, s); }
+
+void Engine::reportVideo(uint64_t proxyId, const VideoStatus& s) {
+    std::lock_guard lock(statusLock_);
+    VideoSlot& slot = videoSlots_[proxyId];
+    if (slot.seq != 0 && slot.status == s) return;
+    slot.status = s;
+    slot.seq = ++videoSeq_;
+    arbitrateVideoLocked();
+}
+
+void Engine::unregisterVideo(uint64_t proxyId) {
+    std::lock_guard lock(statusLock_);
+    const bool erasedVideo = videoSlots_.erase(proxyId) > 0;
+    videoKelirTargets_.erase(proxyId);
+    if (erasedVideo || activeVideoProxy_ == proxyId) arbitrateVideoLocked();
+}
+
+void Engine::reportKelir(const KelirTargetStatus& t) { reportKelir(0, t); }
+
+void Engine::reportKelir(uint64_t proxyId, const KelirTargetStatus& t) {
+    std::lock_guard lock(statusLock_);
+    if (proxyId != 0) videoKelirTargets_[proxyId] = t;
+    if (proxyId != 0 && activeVideoProxy_ != 0 && proxyId != activeVideoProxy_) return;
+    writeKelirLocked(t);
 }
 
 Config Engine::config() const {

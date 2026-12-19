@@ -5,11 +5,12 @@
 
 #pragma once
 
+#include "luwes/of_ffi.h"
 #include "video/gpu.h"
 
-// Luwes's motion on a video's frames: the luma pyramid and block search over the decoded frame, the
-// output pass over the pair it is about to show. The search stays at the decoded size whatever the
-// pair was upscaled to, so an upscale never costs it anything.
+// Luwes's motion on a video's frames: uses Adreno hardware VK_NV_optical_flow (clean-room AFME
+// rewrite, zero proprietary blob) when available, with automatic fallback to the compute-shader
+// luma pyramid + block search + kSubpixel refinement. The output pass warps the pair at any phase.
 namespace framefx::video {
 
 class Motion {
@@ -36,10 +37,12 @@ public:
     // One frame at `phase` between the pair's other frame and `cur`, into `target`.
     void recordOutput(VkCommandBuffer cb, VkFramebuffer target, int cur, float phase);
 
+    bool usingHardwareOpticalFlow() const { return hwOpticalFlow_; }
+
 private:
     static constexpr int kLevels = 4;  // 1/2 to 1/16 of the frame
-    static constexpr int kFinest = 1;  // the search stops at 1/4: 32-pixel blocks
-    static constexpr int kMotionSets = 3 + 5 * (kLevels - 1 - kFinest);
+    static constexpr int kFinest = 1;  // compute fallback stops at 1/4: 32-pixel blocks
+    static constexpr int kMotionSets = 3 + 5 * (kLevels - 1 - kFinest) + 1;  // +1 for kSubpixel
 
     struct Dispatch {
         VkDescriptorSet set = VK_NULL_HANDLE;
@@ -49,6 +52,8 @@ private:
 
     uint32_t levelWidth(int level) const { return alignedWidth_ >> (level + 1); }
     uint32_t levelHeight(int level) const { return alignedHeight_ >> (level + 1); }
+    bool setupHwOpticalFlow();
+    void freeHwOpticalFlow();
     void freeSized();
 
     const Gpu& g_;
@@ -59,15 +64,19 @@ private:
     VkShaderModule vertex_ = VK_NULL_HANDLE;
     VkShaderModule pyramidModule_ = VK_NULL_HANDLE;
     VkShaderModule motionModule_ = VK_NULL_HANDLE;
+    VkShaderModule ofRefineModule_ = VK_NULL_HANDLE;
     VkShaderModule outputModule_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout pyramidLayout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout motionLayout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ofRefineLayout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout outputLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pyramidPipe_ = VK_NULL_HANDLE;
     VkPipelineLayout motionPipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout ofRefinePipe_ = VK_NULL_HANDLE;
     VkPipelineLayout outputPipe_ = VK_NULL_HANDLE;
     VkPipeline pyramid_ = VK_NULL_HANDLE;
     VkPipeline motion_ = VK_NULL_HANDLE;
+    VkPipeline ofRefine_ = VK_NULL_HANDLE;
     VkPipeline output_ = VK_NULL_HANDLE;
 
     uint32_t width_ = 0;
@@ -78,7 +87,7 @@ private:
     uint32_t pairHeight_ = 0;
     Image luma_[2][kLevels];
     VkFramebuffer lumaTarget_[2][kLevels] = {};
-    Image field_[kLevels][2];  // kFinest and coarser
+    Image field_[kLevels][2];  // compute fallback: kFinest and coarser
     Image global_;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkDescriptorSet pyramidSet_[2][kLevels] = {};
@@ -86,7 +95,23 @@ private:
     VkDescriptorSet outputSet_[2] = {};
     bool primed_ = false;
     bool searched_ = false;
+    int lastCur_ = 0;
 
+    // Clean-room Adreno hardware VK_NV_optical_flow + of_refine.comp + Rust governor state.
+    bool hwOpticalFlow_ = false;
+    uint32_t ofGridW_ = 0;
+    uint32_t ofGridH_ = 0;
+    luwes::afme::OfSessionState ofState_ = {};
+    VkOpticalFlowSessionNV ofSession_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    Image hwFlow_[2];
+    Image ofMid_[2];
+    Image refinedFlow_[2];
+    VkDescriptorSet ofRefineSet_[2][2] = {};
+    VkBuffer lumaReadback_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceMemory lumaReadbackMem_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    void* lumaReadbackMap_[2] = {nullptr, nullptr};
+
+    // Compute fallback cut() readback.
     VkBuffer errors_ = VK_NULL_HANDLE;
     VkDeviceMemory errorsMemory_ = VK_NULL_HANDLE;
     void* errorsMap_ = nullptr;

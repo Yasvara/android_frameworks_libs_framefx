@@ -22,12 +22,18 @@ layout(BINDING(1, 0), r32ui) uniform highp uimage2D splat;
 layout(BINDING(2, 1), rgba16f) writeonly uniform highp image2D phase;
 
 PARAMS;  // P(0): x pass, y t, z 1 to interpolate (0 extrapolate), w 1 to splat
+         // P(1): x 1 if input `dense` is refined OFE (vx, vy, conf, disocc), y flowScale
 
 const uint kEmpty = 0xffffffffu;
-const uint kIndexBits = 20u;
+// 22 index bits (up to 4,194,304 px: covers 4K half-res 1920x1080 = 2,073,600 px)
+// + 10 quantized depth-order bits (0..1022, reserving 0xffffffffu for kEmpty).
+// Stays 32-bit r32ui imageAtomicMin for Vulkan 1.0/1.1 compatibility on Adreno 825.
+const uint kIndexBits = 22u;
+const uint kOrderMax = (1u << (32u - kIndexBits)) - 2u;  // 1022u
 
 uint keyOf(float order, ivec2 s, int width) {
-    return uint(clamp(order, 0.0, 1.0) * 4095.0) << kIndexBits | uint(s.y * width + s.x);
+    uint idx = uint(s.y * width + s.x) & ((1u << kIndexBits) - 1u);
+    return (uint(clamp(order, 0.0, 1.0) * float(kOrderMax)) << kIndexBits) | idx;
 }
 
 ivec2 sourceOf(uint key, int width) {
@@ -46,11 +52,15 @@ void main() {
     }
     if (pass == 1) {
         vec4 v = texelFetch(dense, p, 0);
-        vec2 b = 0.5 * v.xy;  // half-size pixels
+        bool isOf = P(1).x > 0.5;
+        float scale = isOf ? P(1).y : 1.0;
+        if (isOf && v.z < 0.15) return;
+        vec2 b = 0.5 * (v.xy * scale);  // half-size pixels
         float t = P(0).y;
         vec2 at = vec2(p) + 0.5 + (P(0).z > 0.5 ? b * (1.0 - t) : -b * t);
         ivec2 o = ivec2(floor(at - 0.5));
-        uint key = keyOf(v.w, p, size.x);
+        float order = isOf ? clamp(v.w, 0.0, 1.0) : v.w;
+        uint key = keyOf(order, p, size.x);
         for (int j = 0; j < 2; j++) {
             for (int i = 0; i < 2; i++) {
                 ivec2 q = o + ivec2(i, j);
@@ -91,12 +101,16 @@ void main() {
         return;
     }
     vec4 v = texelFetch(dense, sourceOf(key, size.x), 0);
+    bool isOf = P(1).x > 0.5;
+    float scale = isOf ? P(1).y : 1.0;
+    vec2 bFrame = v.xy * scale;
     // Where the current frame holds this content, in half-size pixels.
     float t = P(0).y;
-    vec2 b = 0.5 * v.xy;
+    vec2 b = 0.5 * bFrame;
     vec2 at = vec2(p) + 0.5 + (P(0).z > 0.5 ? -b * (1.0 - t) : b * t);
     ivec2 q = clamp(ivec2(floor(at)), ivec2(0), size - 1);
-    vec2 there = 0.5 * texelFetch(dense, q, 0).xy;
+    vec2 there = 0.5 * (texelFetch(dense, q, 0).xy * scale);
     bool covered = length(there - b) > max(2.0, 0.1 * length(b));
-    imageStore(phase, p, vec4(v.xyz, covered ? 2.0 : 1.0));
+    if (isOf) covered = covered || (v.w > 0.5);
+    imageStore(phase, p, vec4(bFrame, isOf ? 0.0 : v.z, covered ? 2.0 : 1.0));
 }

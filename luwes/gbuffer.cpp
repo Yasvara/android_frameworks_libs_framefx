@@ -72,14 +72,12 @@ bool Invert4x4(const float* m, float* out) {
 }
 
 void GBufferFeed::configure(const std::string& packages, const std::string& package) {
-    on_ = afme_ = inverse_ = false;
+    on_ = inverse_ = false;
     const std::string app = package.substr(0, package.find(':'));
     std::stringstream words(packages);
     for (std::string word; std::getline(words, word, ',');) {
         const std::string w = Trim(word);
-        if (w == "afme") {
-            afme_ = true;
-        } else if (w == "inverse") {
+        if (w == "inverse") {
             inverse_ = true;
         } else if (!w.empty() && w == app) {
             on_ = true;
@@ -118,7 +116,7 @@ std::string GBufferFeed::report(int64_t now, int64_t periodNs) {
     const GBufferOutput& o = out_;
     std::string s = Format(
             "gbuffer: depth %.2f %ux%u fmt %u %s, velocity %.2f %ux%u fmt %u%s, camera %.2f, "
-            "scene %.2f; %llu frames, %llu reprojected, %llu cuts, %.1f us/frame%s%s",
+            "scene %.2f; %llu frames, %llu reprojected, %llu cuts, %.1f us/frame%s",
             o.depth, in_.depthWidth, in_.depthHeight, in_.depthFormat,
             o.range == DepthRangeKind::kReversed ? "reversed"
                     : o.range == DepthRangeKind::kForwardGl ? "forward GL" : "forward",
@@ -126,7 +124,7 @@ std::string GBufferFeed::report(int64_t now, int64_t periodNs) {
             in_.temporal ? " TAA" : "", o.camera, o.scene, static_cast<unsigned long long>(frames_),
             static_cast<unsigned long long>(reprojected_), static_cast<unsigned long long>(cuts_),
             static_cast<double>(updateNs_) / 1e3 / static_cast<double>(frames_),
-            warmed_ ? ", profile warm" : "", afme_ ? ", feeds AFME" : "");
+            warmed_ ? ", profile warm" : "");
     if (o.reprojectValid) {
         s += Format(" R [%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f]",
                                          o.reproject[0], o.reproject[1], o.reproject[2],

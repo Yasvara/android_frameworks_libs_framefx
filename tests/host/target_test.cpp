@@ -158,9 +158,13 @@ TEST(Target, RenderScaleChangeRestartsHistoryAndKeepsPacing) {
     Target target;
     int64_t now = 0;
     Target::Decision d;
+    LuwesSettings capped;
+    capped.pacing = PacingMode::kTargetFps;
+    capped.targetFps = 135;
+    capped.capReal = true;
     auto frame = [&](int width, int height) {
         now += 6 * kMs;
-        d = target.begin({now, width, height, 0, kRefresh135}, luwes(2));
+        d = target.begin({now, width, height, 0, kRefresh135}, capped);
         if (!d.process) return;
         target.captured();
         Pace(target, &now, d);
@@ -207,6 +211,37 @@ TEST(Meter, ReportsRatesOncePerSecond) {
     EXPECT_EQ(2, reports);
     EXPECT_NEAR(30.3, meter.realFps(), 0.5);
     EXPECT_NEAR(90.9, meter.presentedFps(), 1.5);
+}
+
+TEST(DynamicModeGovernor, BridgesCleanlyBetweenInterpAndExtrap) {
+    DynamicModeGovernor gov;
+    gov.reset(Mode::kInterpolate);
+    // Steady 60 fps stays in kInterp.
+    for (int i = 0; i < 10; i++) {
+        auto out = gov.step(16'666'667, 16.67f);
+        EXPECT_EQ(Mode::kInterpolate, out.activeMode);
+        EXPECT_TRUE(out.allowGenerate);
+    }
+    // Scene cut triggers 1-frame real-only drain bridge to kExtrap.
+    gov.notifyCut();
+    auto bridge = gov.step(16'666'667, 16.67f);
+    EXPECT_FALSE(bridge.allowGenerate);
+    EXPECT_EQ(DynamicModeGovernor::State::kDrainingToExtrap, gov.state());
+    auto extrap = gov.step(16'666'667, 16.67f);
+    EXPECT_EQ(Mode::kExtrapolate, extrap.activeMode);
+    EXPECT_TRUE(extrap.allowGenerate);
+    EXPECT_EQ(DynamicModeGovernor::State::kExtrap, gov.state());
+    // Sustained steady frames (>30 frames) prime back to kInterp via 1-frame real-only bridge.
+    bool sawPrime = false;
+    for (int i = 0; i < 40; i++) {
+        auto out = gov.step(16'666'667, 16.67f);
+        if (gov.state() == DynamicModeGovernor::State::kPrimingToInterp) {
+            EXPECT_FALSE(out.allowGenerate);
+            sawPrime = true;
+        }
+    }
+    EXPECT_TRUE(sawPrime);
+    EXPECT_EQ(DynamicModeGovernor::State::kInterp, gov.state());
 }
 
 TEST(Sleep, WaitsUntilTheDeadline) {

@@ -53,7 +53,8 @@ float orderOf(float z) { return P(2).w > 0.5 ? 1.0 - z : z; }
 void main() {
     vec2 x = gl_FragCoord.xy;
     vec2 uv = x / P(1).zw;
-    vec2 block = textureLod(field, uv, 0.0).xy * P(1).y;
+    vec4 fieldSample = textureLod(field, uv, 0.0);
+    vec2 block = fieldSample.xy * P(1).y;
     // The target covers the aligned frame; the game's buffers cover the frame.
     vec2 vuv = uv * P(2).xy;
     if (P(1).x > 0.5) vuv.y = 1.0 - vuv.y;
@@ -82,7 +83,8 @@ void main() {
         vt = best;
     }
     if (P(0).x < 0.5) {
-        back = vec4(block, 0.0, order);
+        // Preserve refined OFE metadata (confidence, disocclusion) in .zw when no game velocity.
+        back = vec4(block, fieldSample.z, fieldSample.w);
         return;
     }
     vec2 game = decode(texelFetch(velocity, vt, 0).xy);

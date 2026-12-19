@@ -63,10 +63,57 @@ vec3 finished(vec3 c, vec2 px) {
 
 const int kExtrapolate = 0;
 const int kInterpolate = 1;
+const int kCopyCurrent = 2;
 const int kComposeLayer = 3;
 
 vec2 backAt(vec2 q) {
     return texture(field, (q + 0.5) / P(0).zw).xy * P(1).z;
+}
+
+// Edge-aware back vector lookup: prevents foreground/background vector mixing across sharp
+// motion boundaries (halo/ghosting suppression) when the 4 surrounding blocks diverge > 2 px.
+vec2 edgeAwareBackAt(vec2 q) {
+    vec2 f = (q + 0.5) / P(0).zw * vec2(textureSize(field, 0)) - 0.5;
+    ivec2 o = ivec2(floor(f));
+    ivec2 last = textureSize(field, 0) - 1;
+    vec2 lo = vec2(1e9);
+    vec2 hi = vec2(-1e9);
+    for (int i = 0; i < 4; i++) {
+        vec2 v = texelFetch(field, clamp(o + ivec2(i & 1, i >> 1), ivec2(0), last), 0).xy;
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+    vec2 spread = (hi - lo) * P(1).z;
+    if (max(spread.x, spread.y) > 2.0) {
+        return texelFetch(field, clamp(ivec2(floor(f + 0.5)), ivec2(0), last), 0).xy * P(1).z;
+    }
+    return backAt(q);
+}
+
+// 5-tap Catmull-Rom sharpening sampler to prevent bilinear blur on moving textures.
+vec3 sampleCatmullRom5(sampler2D frame, vec2 q) {
+    vec2 sz = P(0).xy;
+    vec2 tc = q + 0.5;
+    vec2 f = fract(tc - 0.5);
+    vec2 c = floor(tc - 0.5) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+    vec2 s0 = w1 + w2;
+    vec2 f0 = w2 / max(s0, vec2(1e-5));
+    vec2 t0 = (c - 1.0) / sz;
+    vec2 t1 = (c + f0) / sz;
+    vec2 t2 = (c + 2.0) / sz;
+    vec3 res = (texture(frame, vec2(t1.x, t0.y)).rgb * w0.y +
+                texture(frame, vec2(t0.x, t1.y)).rgb * w0.x +
+                texture(frame, vec2(t1.x, t1.y)).rgb * (s0.x * s0.y) +
+                texture(frame, vec2(t2.x, t1.y)).rgb * w3.x +
+                texture(frame, vec2(t1.x, t2.y)).rgb * w3.y) /
+               max(w0.y + w0.x + s0.x * s0.y + w3.x + w3.y, 1e-5);
+    return clamp(res, 0.0, 1.0);
 }
 
 // At phase t the field is per half-size pixel, and a filtered read across a character's edge
@@ -96,6 +143,11 @@ float coveredAt(vec2 p) {
 // How much the vector at q is the game's own.
 float gameAt(vec2 q) {
     return P(2).w > 0.5 ? texture(field, (q + 0.5) / P(0).zw).z : 0.0;
+}
+
+// Refined optical flow metadata (active when P(3).y > 0.5): vec2(confidence, disocclusion).
+vec2 flowMetaAt(vec2 q) {
+    return clamp(texture(field, (q + 0.5) / P(0).zw).zw, 0.0, 1.0);
 }
 
 vec3 sampleAt(sampler2D frame, vec2 q) {
@@ -135,6 +187,10 @@ void main() {
         color = vec4(kelirOver(composeLayer(ivec2(p), gl_FragCoord.xy), gl_FragCoord.xy), 1.0);
         return;
     }
+    if (int(P(1).y) == kCopyCurrent) {
+        color = vec4(emit(texelFetch(current, ivec2(p), 0).rgb, gl_FragCoord.xy), 1.0);
+        return;
+    }
     vec3 now = texelFetch(current, ivec2(p), 0).rgb;
     vec3 before = texelFetch(previous, ivec2(p), 0).rgb;
     vec3 d = abs(now - before);
@@ -151,33 +207,59 @@ void main() {
         if (atPhase) {
             q = p - bp * (1.0 - t);
         } else {
-            for (int i = 0; i < 3; i++) q = p - backAt(q) * (1.0 - t);
+            q = p - backAt(q) * (1.0 - t);
+            q = p - backAt(q) * (1.0 - t);
         }
+        vec2 bq = atPhase ? bp : edgeAwareBackAt(q);
         vec3 c1 = sampleAt(current, q);
-        vec2 bq = atPhase ? bp : backAt(q);
         vec3 c0 = sampleAt(previous, q + bq);
         vec3 warped = mix(c0, c1, t);
         float g = atPhase ? gameAt(p) : gameAt(q);
-        // At phase the pixel's content was splatted from the current frame, so c1 is it and c0
-        // is what the frame before had there, maybe something in front of it.
-        vec3 fallback = mix(mix(before, now, t), atPhase || t >= 0.5 ? c1 : c0, g);
-        result = mix(warped, fallback, disagreement(c0, c1) * mix(0.5, 1.0, g));
-        // Covered now: only the previous frame shows it.
-        if (atPhase) result = mix(result, c0, coveredAt(p));
+        if (!atPhase && P(3).y > 0.5) {
+            vec2 meta = flowMetaAt(q);
+            float disocc = smoothstep(0.15, 0.85, meta.y);
+            float warpedErr = disagreement(c0, c1);
+            float unwarpedErr = disagreement(before, now);
+            // Protect static overlays/subtitles where zero-motion agrees much better than warped.
+            if (unwarpedErr < 0.08 && warpedErr > unwarpedErr + 0.12) {
+                result = now;
+            } else {
+                // Single-source photometric snap eliminates double-image ghosting on disocclusions.
+                float eC0 = disagreement(c0, before);
+                float eC1 = disagreement(c1, now);
+                vec3 single = (eC1 + (1.0 - t) * 0.04 < eC0 + t * 0.04) ? c1 : c0;
+                float snapW = max(disocc, smoothstep(0.18, 0.55, warpedErr));
+                result = mix(warped, single, snapW);
+            }
+        } else {
+            // At phase the pixel's content was splatted from the current frame, so c1 is it and c0
+            // is what the frame before had there, maybe something in front of it.
+            vec3 fallback = mix(mix(before, now, t), atPhase || t >= 0.5 ? c1 : c0, g);
+            result = mix(warped, fallback, disagreement(c0, c1) * mix(0.5, 1.0, g));
+            // Covered now: only the previous frame shows it.
+            if (atPhase) result = mix(result, c0, coveredAt(p));
+        }
     } else {
         vec2 q = p;
         vec2 bp = atPhase ? phaseBackAt(p) : vec2(0.0);
         if (atPhase) {
             q = p + bp * t;
         } else {
-            for (int i = 0; i < 3; i++) q = p + backAt(q) * t;
+            q = p + backAt(q) * t;
+            q = p + backAt(q) * t;
         }
-        vec2 b = atPhase ? bp : backAt(q);
+        vec2 b = atPhase ? bp : edgeAwareBackAt(q);
         vec3 c1 = sampleAt(current, q);
         vec3 c0 = sampleAt(previous, q + b);
         float g = atPhase ? gameAt(p) : gameAt(q);
-        result = mix(c1, now, disagreement(c0, c1) * 0.5 * (1.0 - g));
-        if (atPhase) result = mix(result, c0, coveredAt(p));
+        if (!atPhase && P(3).y > 0.5) {
+            vec2 meta = flowMetaAt(q);
+            float trust = meta.x * (1.0 - meta.y);
+            result = mix(now, c1, trust * (1.0 - disagreement(c0, c1) * 0.5));
+        } else {
+            result = mix(c1, now, disagreement(c0, c1) * 0.5 * (1.0 - g));
+            if (atPhase) result = mix(result, c0, coveredAt(p));
+        }
     }
     color = vec4(emit(result, gl_FragCoord.xy), 1.0);
 }

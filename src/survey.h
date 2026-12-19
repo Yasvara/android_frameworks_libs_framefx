@@ -18,9 +18,6 @@
 //   full       a shot adds the projections in mapped memory and the watched constants
 //   draws      a shot adds a line per draw of a pass with many: depth use, count, scissor, images
 //   misses     the next 4 frames at which Lapis lets go are logged as a shot's are
-//   hud        Hide HUD labels every draw even with the HUD shown, and a shot adds a line per
-//              draw: its label, structural label, raw fields and features, for
-//              lab/hud-detect/train_hud.py
 //   atlas      read once at process start: keep the game's single-channel texture uploads, and a
 //              shot writes the draws that read them to cache/framefx-atlas: their vertices,
 //              indices and constants, with the textures as uploaded
@@ -39,8 +36,6 @@ bool enabled();
 bool shooting();
 // Whether a shot lists its draws.
 bool drawList();
-// Whether Hide HUD labels draws for the survey, while the `hud` word is set.
-bool hudDraws();
 // What this process does with text as it goes to the GPU. Fixed at the first call of any of them.
 bool atlas();
 bool textCost();

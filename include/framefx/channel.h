@@ -100,25 +100,38 @@ enum SectionId : uint8_t {
 inline constexpr uint8_t kLepasMajor = 1;
 
 // Luwes section v1, 8 bytes:
-//   0 u8 major (1)  1 u8 multiplier: 0 off, else presents per real frame
-//   2 u8 mode       3 u8 flags: bit0 HUD protection, bit1 Luwes's own motion over Qualcomm AFME
-//   4 u32 0
+//   0 u8 major (1)  1 u8 multiplier: 0 off (or Target FPS mode), else 2..4 presents per real frame
+//   2 u8 mode       3 u8 flags: bit0 HUD protection, bit1 Luwes's own motion over Qualcomm AFME,
+//                               bit2 Target FPS pacing mode, bit3 cap real game FPS for power
+//   4 u8 targetFps: 0 in Multiplier mode, else 30..240 Hz when bit2 is set
+//   5..7 u8[3] 0
 inline constexpr size_t kLuwesSectionSize = 8;
 inline constexpr uint8_t kLuwesMajor = 1;
 inline constexpr uint8_t kLuwesHudProtection = 1u << 0;
 inline constexpr uint8_t kLuwesOwnEngine = 1u << 1;
+inline constexpr uint8_t kLuwesPacingTarget = 1u << 2;
+inline constexpr uint8_t kLuwesCapReal = 1u << 3;
 inline constexpr int kMinMultiplier = 2;
 inline constexpr int kMaxMultiplier = 4;
+inline constexpr int kMinTargetFps = 30;
+inline constexpr int kMaxTargetFps = 240;
 
 enum class Mode : uint8_t {
     kExtrapolate = 0,  // real frame first, synthetic frames after it
     kInterpolate = 1,  // synthetic frames between the previous and the held real frame
+    kDynamic = 2,      // automatically switches between interpolate and extrapolate
+};
+
+enum class PacingMode : uint8_t {
+    kMultiplier = 0,   // pure frame insertion (2x/3x/4x) without forcing a base-FPS cap
+    kTargetFps = 1,    // adapt multiplier to reach targetFps (optionally capping real FPS)
 };
 
 // Video section v1, 8 bytes; none means neither:
 //   0 u8 major (1)  1 u8 motion: 0 off, else the display rate to generate up to, Hz
-//   2 u8 flags: bit0 upscale to the app's surface, bit1 Qualcomm AFME over Luwes's own motion: one
-//   frame between every two  3 u8 smoothness (unorm: 255 follows the motion all the way, less
+//   2 u8 flags: bit0 upscale to the app's surface, bit1 legacy AFME flag (accepted for ABI
+//   compatibility and ignored; maps to open-source motion)
+//   3 u8 smoothness (unorm: 255 follows the motion all the way, less
 //   keeps some of the film's cadence)
 //   4 u16 display's long side  6 u16 short side: what a surface fixed at the video's size is shown
 //   at, which its producer cannot see
@@ -208,6 +221,7 @@ inline constexpr size_t kPresentCountOffset = 352;
 //   28 u8 flags: bit0 generating on the game's scene before its HUD   29..47 0
 inline constexpr size_t kLuwesStatusSize = 48;
 inline constexpr uint8_t kLuwesStatusScene = 1u << 0;
+inline constexpr uint8_t kLuwesStatusHwOpticalFlow = 1u << 1;
 
 enum class LuwesState : uint8_t {
     kOff = 0,
@@ -350,6 +364,7 @@ enum class KelirReject : uint8_t {
 inline constexpr size_t kVideoStatusSize = 48;
 inline constexpr uint8_t kVideoStatusUpscaled = 1u << 0;
 inline constexpr uint8_t kVideoStatusSuperres = 1u << 1;
+inline constexpr uint8_t kVideoStatusHwOpticalFlow = 1u << 2;
 
 enum class VideoState : uint8_t {
     kOff = 0,

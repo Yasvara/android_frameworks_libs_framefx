@@ -101,7 +101,8 @@ uint32_t maxTriangles() {
 #define FRAMEFX_RAYS_VK(X)                                                                   \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory)        \
     X(FreeMemory) X(BindBufferMemory) X(MapMemory) X(CreateShaderModule)                     \
-    X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline)                      \
+    X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline) \
+    X(CreatePipelineCache) X(DestroyPipelineCache)                      \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout)            \
     X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool)           \
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindPipeline)                     \
@@ -216,6 +217,7 @@ struct Device {
     bool made = false;
     bool broken = false;
     SceneState* scene = nullptr;
+    VkPipelineCache cache = VK_NULL_HANDLE;
     Buffer treeArena;
     Buffer pointArena;
     Buffer uvArena;  // two floats a vertex, beside the points arena's three
@@ -1267,7 +1269,12 @@ bool make(Device& d) {
     compute.stage.module = d.module;
     compute.stage.pName = "main";
     compute.layout = d.pipelineLayout;
-    if (d.vk.CreateComputePipelines(d.device, VK_NULL_HANDLE, 1, &compute, nullptr, &d.convert) !=
+    if (d.cache == VK_NULL_HANDLE) {
+        VkPipelineCacheCreateInfo cache = {};
+        cache.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        d.vk.CreatePipelineCache(d.device, &cache, nullptr, &d.cache);
+    }
+    if (d.vk.CreateComputePipelines(d.device, d.cache, 1, &compute, nullptr, &d.convert) !=
         VK_SUCCESS) {
         return false;
     }
@@ -1282,6 +1289,7 @@ bool make(Device& d) {
 
 void freeDevice(Device& d) {
     if (d.convert != VK_NULL_HANDLE) d.vk.DestroyPipeline(d.device, d.convert, nullptr);
+    if (d.cache != VK_NULL_HANDLE) d.vk.DestroyPipelineCache(d.device, d.cache, nullptr);
     if (d.module != VK_NULL_HANDLE) d.vk.DestroyShaderModule(d.device, d.module, nullptr);
     if (d.pool != VK_NULL_HANDLE) d.vk.DestroyDescriptorPool(d.device, d.pool, nullptr);
     if (d.pipelineLayout != VK_NULL_HANDLE) {

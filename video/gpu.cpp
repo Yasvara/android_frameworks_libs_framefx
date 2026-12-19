@@ -10,11 +10,11 @@
 #include <framefx/hook.h>
 #include <log/log.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
 #include "kelir/vulkan.h"
-#include "luwes/afme.h"
 
 namespace framefx::video {
 namespace {
@@ -29,6 +29,28 @@ constexpr const char* kExtensions[] = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
 };
 
+bool hasExtension(const std::vector<VkExtensionProperties>& extensions, const char* wanted) {
+    for (const auto& e : extensions) {
+        if (strcmp(e.extensionName, wanted) == 0) return true;
+    }
+    return false;
+}
+
+void cleanupFailedBringUp(Gpu* g) {
+    if (g->device != VK_NULL_HANDLE) {
+        if (g->pipelineCache != VK_NULL_HANDLE && g->DestroyPipelineCache != nullptr) {
+            g->DestroyPipelineCache(g->device, g->pipelineCache, nullptr);
+            g->pipelineCache = VK_NULL_HANDLE;
+        }
+        vkDestroyDevice(g->device, nullptr);
+        g->device = VK_NULL_HANDLE;
+    }
+    if (g->instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(g->instance, nullptr);
+        g->instance = VK_NULL_HANDLE;
+    }
+}
+
 bool bringUp(Gpu* g) {
     VkApplicationInfo app = {};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -37,36 +59,55 @@ bool bringUp(Gpu* g) {
     VkInstanceCreateInfo create = {};
     create.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     create.pApplicationInfo = &app;
-    VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&create, nullptr, &instance) != VK_SUCCESS) {
+    if (vkCreateInstance(&create, nullptr, &g->instance) != VK_SUCCESS) {
         ALOGW("video: no Vulkan instance");
         return false;
     }
     uint32_t count = 1;
-    vkEnumeratePhysicalDevices(instance, &count, &g->physical);
-    if (g->physical == VK_NULL_HANDLE) return false;
+    vkEnumeratePhysicalDevices(g->instance, &count, &g->physical);
+    if (g->physical == VK_NULL_HANDLE) {
+        cleanupFailedBringUp(g);
+        return false;
+    }
 
     uint32_t supported = 0;
     vkEnumerateDeviceExtensionProperties(g->physical, nullptr, &supported, nullptr);
     std::vector<VkExtensionProperties> extensions(supported);
     vkEnumerateDeviceExtensionProperties(g->physical, nullptr, &supported, extensions.data());
     for (const char* wanted : kExtensions) {
-        bool found = false;
-        for (const auto& e : extensions) found = found || strcmp(e.extensionName, wanted) == 0;
-        if (!found) {
+        if (!hasExtension(extensions, wanted)) {
             ALOGW("video: the GPU lacks %s", wanted);
+            cleanupFailedBringUp(g);
             return false;
         }
     }
+    const bool hasSubgroupControlExt =
+            hasExtension(extensions, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    const bool hasOpticalFlowExt = hasExtension(extensions, VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
 
+    VkPhysicalDeviceOpticalFlowFeaturesNV opticalFlowFeat = {};
+    opticalFlowFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroupControlFeat = {};
+    subgroupControlFeat.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr = {};
     ycbcr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    void** featTail = &ycbcr.pNext;
+    if (hasSubgroupControlExt) {
+        *featTail = &subgroupControlFeat;
+        featTail = &subgroupControlFeat.pNext;
+    }
+    if (hasOpticalFlowExt) {
+        *featTail = &opticalFlowFeat;
+        featTail = &opticalFlowFeat.pNext;
+    }
     VkPhysicalDeviceFeatures2 features = {};
     features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features.pNext = &ycbcr;
     vkGetPhysicalDeviceFeatures2(g->physical, &features);
     if (!ycbcr.samplerYcbcrConversion) {
         ALOGW("video: the GPU has no Y'CbCr sampler");
+        cleanupFailedBringUp(g);
         return false;
     }
 
@@ -75,19 +116,66 @@ bool bringUp(Gpu* g) {
     std::vector<VkQueueFamilyProperties> queues(families);
     vkGetPhysicalDeviceQueueFamilyProperties(g->physical, &families, queues.data());
     for (uint32_t i = 0; i < families && g->family == UINT32_MAX; i++) {
-        if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) g->family = i;
+        if ((queues[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            g->family = i;
+        }
     }
-    if (g->family == UINT32_MAX) return false;
+    if (g->family == UINT32_MAX) {
+        for (uint32_t i = 0; i < families && g->family == UINT32_MAX; i++) {
+            if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) g->family = i;
+        }
+    }
+    if (g->family == UINT32_MAX) {
+        cleanupFailedBringUp(g);
+        return false;
+    }
 
-    const float priority = 1.0f;
+    const uint32_t requestedQueues =
+            std::max<uint32_t>(1, std::min<uint32_t>(queues[g->family].queueCount, Gpu::kMaxQueues));
+    const float priorities[Gpu::kMaxQueues] = {1.0f, 1.0f};
     VkDeviceQueueCreateInfo queue = {};
     queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queue.queueFamilyIndex = g->family;
-    queue.queueCount = 1;
-    queue.pQueuePriorities = &priority;
+    queue.queueCount = requestedQueues;
+    queue.pQueuePriorities = priorities;
+
+    std::vector<const char*> enabledExtensions(std::begin(kExtensions), std::end(kExtensions));
+    const bool enableSubgroupControl =
+            hasSubgroupControlExt && subgroupControlFeat.subgroupSizeControl == VK_TRUE;
+    const bool enableOpticalFlow = hasOpticalFlowExt && opticalFlowFeat.opticalFlow == VK_TRUE;
+    if (enableSubgroupControl) {
+        enabledExtensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    }
+    if (enableOpticalFlow) {
+        enabledExtensions.push_back(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+    }
+    if (hasExtension(extensions, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME)) {
+        enabledExtensions.push_back(VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+    }
+
+    VkPhysicalDeviceOpticalFlowFeaturesNV enabledOpticalFlow = {};
+    enabledOpticalFlow.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV;
+    enabledOpticalFlow.opticalFlow = VK_TRUE;
+
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT enabledSubgroupControl = {};
+    enabledSubgroupControl.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+    enabledSubgroupControl.subgroupSizeControl = VK_TRUE;
+
     VkPhysicalDeviceSamplerYcbcrConversionFeatures enabled = {};
     enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
     enabled.samplerYcbcrConversion = VK_TRUE;
+    void** enableTail = &enabled.pNext;
+    if (enableSubgroupControl) {
+        *enableTail = &enabledSubgroupControl;
+        enableTail = &enabledSubgroupControl.pNext;
+    }
+    if (enableOpticalFlow) {
+        *enableTail = &enabledOpticalFlow;
+        enableTail = &enabledOpticalFlow.pNext;
+    }
+
     // motion.comp writes its field to an rgba16f storage image, which is not a mandatory format.
     VkPhysicalDeviceFeatures enabledFeatures = {};
     enabledFeatures.shaderStorageImageExtendedFormats =
@@ -101,46 +189,40 @@ bool bringUp(Gpu* g) {
     device.pEnabledFeatures = &enabledFeatures;
     device.queueCreateInfoCount = 1;
     device.pQueueCreateInfos = &queue;
-    device.enabledExtensionCount = static_cast<uint32_t>(std::size(kExtensions));
-    device.ppEnabledExtensionNames = kExtensions;
-    const framefx_vk_instance table = {
-            .get_properties2 = vkGetPhysicalDeviceProperties2,
-            .get_features2 = vkGetPhysicalDeviceFeatures2,
-            .get_format_properties2 = vkGetPhysicalDeviceFormatProperties2,
-            .get_memory_properties2 = vkGetPhysicalDeviceMemoryProperties2,
-            .enumerate_extensions = vkEnumerateDeviceExtensionProperties,
-            .create_device = vkCreateDevice,
-            .get_device_proc_addr = vkGetDeviceProcAddr,
-            .instance = instance,
-    };
-    g->instance = instance;
-    // What AFME needs, where the library and the optical-flow hardware are both there.
-    luwes::afme::DeviceInfo extended;
-    g->opticalFlow = luwes::afme::Load() != nullptr &&
-            luwes::afme::Extend(table, g->physical, device, &extended);
+    device.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
+    device.ppEnabledExtensionNames = enabledExtensions.data();
+
     gCreating = true;
-    VkResult made = vkCreateDevice(g->physical, g->opticalFlow ? &extended.info : &device, nullptr,
-                                   &g->device);
-    if (made != VK_SUCCESS && g->opticalFlow) {
-        g->opticalFlow = false;
-        made = vkCreateDevice(g->physical, &device, nullptr, &g->device);
-    }
+    const VkResult made = vkCreateDevice(g->physical, &device, nullptr, &g->device);
     gCreating = false;
     if (made != VK_SUCCESS) {
         ALOGW("video: no device: %d", made);
+        cleanupFailedBringUp(g);
         return false;
     }
-    vkGetDeviceQueue(g->device, g->family, 0, &g->queue);
 
-    bool ok = g->queue != VK_NULL_HANDLE;
-#define LOAD(name)                                                                 \
-    g->name = reinterpret_cast<PFN_vk##name>(vkGetDeviceProcAddr(g->device, "vk" #name)); \
+    bool ok = true;
+    g->queueCount = requestedQueues;
+    for (uint32_t i = 0; i < requestedQueues; i++) {
+        vkGetDeviceQueue(g->device, g->family, i, &g->queues[i]);
+        ok = ok && g->queues[i] != VK_NULL_HANDLE;
+    }
+
+#define LOAD(name)                                                                           \
+    g->name = reinterpret_cast<PFN_vk##name>(vkGetDeviceProcAddr(g->device, "vk" #name));   \
     ok = ok && g->name != nullptr;
     VIDEO_VK(LOAD)
 #undef LOAD
     if (!ok) {
         ALOGW("video: entry points missing");
+        cleanupFailedBringUp(g);
         return false;
+    }
+
+    VkPipelineCacheCreateInfo cacheInfo = {};
+    cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    if (g->CreatePipelineCache(g->device, &cacheInfo, nullptr, &g->pipelineCache) != VK_SUCCESS) {
+        g->pipelineCache = VK_NULL_HANDLE;
     }
 
     vkGetPhysicalDeviceMemoryProperties(g->physical, &g->memory);
@@ -149,19 +231,81 @@ bool bringUp(Gpu* g) {
     if (properties.limits.timestampComputeAndGraphics) {
         g->timestampPeriod = properties.limits.timestampPeriod;
     }
+
+    VkPhysicalDeviceOpticalFlowPropertiesNV ofProps = {};
+    ofProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_PROPERTIES_NV;
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT subgroupControlProps = {};
+    subgroupControlProps.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
     VkPhysicalDeviceSubgroupProperties subgroup = {};
     subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    void** propTail = &subgroup.pNext;
+    if (enableSubgroupControl) {
+        *propTail = &subgroupControlProps;
+        propTail = &subgroupControlProps.pNext;
+    }
+    if (enableOpticalFlow) {
+        *propTail = &ofProps;
+        propTail = &ofProps.pNext;
+    }
     VkPhysicalDeviceProperties2 properties2 = {};
     properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     properties2.pNext = &subgroup;
     vkGetPhysicalDeviceProperties2(g->physical, &properties2);
+    if (enableOpticalFlow) {
+        if (ofProps.minWidth > 0) g->ofMinWidth = ofProps.minWidth;
+        if (ofProps.minHeight > 0) g->ofMinHeight = ofProps.minHeight;
+        if (ofProps.maxWidth > 0) g->ofMaxWidth = ofProps.maxWidth;
+        if (ofProps.maxHeight > 0) g->ofMaxHeight = ofProps.maxHeight;
+        if (ofProps.supportedOutputGridSizes != 0) g->ofGridMask = ofProps.supportedOutputGridSizes;
+    }
+
     constexpr VkSubgroupFeatureFlags kOps =
             VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
             VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-    g->motion = subgroup.subgroupSize >= 64 &&
-            (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+    const bool opsOk = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
             (subgroup.supportedOperations & kOps) == kOps;
+    const bool canRequire64 = enableSubgroupControl &&
+            (subgroupControlProps.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+            subgroupControlProps.minSubgroupSize <= 64 &&
+            subgroupControlProps.maxSubgroupSize >= 64;
+    const bool sizeOk = subgroup.subgroupSize == 64 || canRequire64;
+    g->requireSubgroup64 = canRequire64 && subgroup.subgroupSize != 64;
+    g->computeMotion = enabledFeatures.shaderStorageImageExtendedFormats == VK_TRUE && opsOk && sizeOk;
 
+    if (enableOpticalFlow) {
+        const auto loadOf = [&](const char* sym) -> PFN_vkVoidFunction {
+            PFN_vkVoidFunction fn = vkGetDeviceProcAddr(g->device, sym);
+            if (fn == nullptr) fn = vkGetInstanceProcAddr(g->instance, sym);
+            return fn;
+        };
+        g->CreateOpticalFlowSessionNV = reinterpret_cast<PFN_vkCreateOpticalFlowSessionNV>(
+                loadOf("vkCreateOpticalFlowSessionNV"));
+        g->DestroyOpticalFlowSessionNV = reinterpret_cast<PFN_vkDestroyOpticalFlowSessionNV>(
+                loadOf("vkDestroyOpticalFlowSessionNV"));
+        g->BindOpticalFlowSessionImageNV = reinterpret_cast<PFN_vkBindOpticalFlowSessionImageNV>(
+                loadOf("vkBindOpticalFlowSessionImageNV"));
+        g->CmdOpticalFlowExecuteNV = reinterpret_cast<PFN_vkCmdOpticalFlowExecuteNV>(
+                loadOf("vkCmdOpticalFlowExecuteNV"));
+        g->opticalFlow = g->CreateOpticalFlowSessionNV != nullptr &&
+                g->DestroyOpticalFlowSessionNV != nullptr &&
+                g->BindOpticalFlowSessionImageNV != nullptr &&
+                g->CmdOpticalFlowExecuteNV != nullptr;
+    }
+    g->motion = g->computeMotion || g->opticalFlow;
+    ALOGI("video: GPU capabilities: hwOpticalFlow=%d computeMotion=%d queues=%u",
+          g->opticalFlow, g->computeMotion, g->queueCount);
+
+    const framefx_vk_instance table = {
+            .get_properties2 = vkGetPhysicalDeviceProperties2,
+            .get_features2 = vkGetPhysicalDeviceFeatures2,
+            .get_format_properties2 = vkGetPhysicalDeviceFormatProperties2,
+            .get_memory_properties2 = vkGetPhysicalDeviceMemoryProperties2,
+            .enumerate_extensions = vkEnumerateDeviceExtensionProperties,
+            .create_device = vkCreateDevice,
+            .get_device_proc_addr = vkGetDeviceProcAddr,
+            .instance = g->instance,
+    };
     // Kelir draws here with its own objects, as on a game's device.
     kelir::vulkan::onDevice(&table, g->physical, g->device);
     return true;
@@ -193,6 +337,7 @@ VkImageView MakeView(const Gpu& g, VkImage image, VkFormat format, const void* n
 
 bool MakeImage(const Gpu& g, Image* out, VkFormat format, uint32_t width, uint32_t height,
                VkImageUsageFlags usage) {
+    *out = Image();
     VkImageCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = VK_IMAGE_TYPE_2D;
@@ -205,7 +350,10 @@ bool MakeImage(const Gpu& g, Image* out, VkFormat format, uint32_t width, uint32
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (g.CreateImage(g.device, &info, nullptr, &out->image) != VK_SUCCESS) return false;
+    if (g.CreateImage(g.device, &info, nullptr, &out->image) != VK_SUCCESS) {
+        FreeImage(g, *out);
+        return false;
+    }
     VkMemoryRequirements requirements;
     g.GetImageMemoryRequirements(g.device, out->image, &requirements);
     VkMemoryAllocateInfo allocate = {};
@@ -216,10 +364,15 @@ bool MakeImage(const Gpu& g, Image* out, VkFormat format, uint32_t width, uint32
     if (allocate.memoryTypeIndex == UINT32_MAX ||
         g.AllocateMemory(g.device, &allocate, nullptr, &out->memory) != VK_SUCCESS ||
         g.BindImageMemory(g.device, out->image, out->memory, 0) != VK_SUCCESS) {
+        FreeImage(g, *out);
         return false;
     }
     out->view = MakeView(g, out->image, format, nullptr);
-    return out->view != VK_NULL_HANDLE;
+    if (out->view == VK_NULL_HANDLE) {
+        FreeImage(g, *out);
+        return false;
+    }
+    return true;
 }
 
 void FreeImage(const Gpu& g, Image& image) {
@@ -350,7 +503,7 @@ VkPipeline MakeFullscreen(const Gpu& g, VkShaderModule vertex, VkShaderModule fr
     info.layout = layout;
     info.renderPass = pass;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    g.CreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    g.CreateGraphicsPipelines(g.device, g.pipelineCache, 1, &info, nullptr, &pipeline);
     return pipeline;
 }
 
@@ -367,8 +520,13 @@ VkSampler MakeSampler(const Gpu& g, VkFilter filter) {
 
 VkDescriptorSetLayout MakeSetLayout(const Gpu& g, uint32_t sampled, uint32_t storage,
                                     VkShaderStageFlags stages) {
-    VkDescriptorSetLayoutBinding bindings[8] = {};
+    constexpr uint32_t kMaxBindings = 8;
     const uint32_t count = sampled + storage;
+    if (count > kMaxBindings) {
+        ALOGE("video: MakeSetLayout binding count %u exceeds %u", count, kMaxBindings);
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorSetLayoutBinding bindings[kMaxBindings] = {};
     for (uint32_t i = 0; i < count; i++) {
         bindings[i].binding = i;
         bindings[i].descriptorType = i < sampled ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
@@ -411,8 +569,14 @@ VkDescriptorSet AllocateSet(const Gpu& g, VkDescriptorPool pool, VkDescriptorSet
 
 void WriteSet(const Gpu& g, VkDescriptorSet set, std::initializer_list<Binding> sampled,
               const Binding* storage) {
-    VkDescriptorImageInfo images[8];
-    VkWriteDescriptorSet writes[8] = {};
+    constexpr uint32_t kMaxBindings = 8;
+    const size_t total = sampled.size() + (storage != nullptr ? 1u : 0u);
+    if (total > kMaxBindings) {
+        ALOGE("video: WriteSet binding count %zu exceeds %u", total, kMaxBindings);
+        return;
+    }
+    VkDescriptorImageInfo images[kMaxBindings];
+    VkWriteDescriptorSet writes[kMaxBindings] = {};
     uint32_t n = 0;
     for (const Binding& b : sampled) {
         images[n] = {b.sampler, b.view, b.layout};
@@ -477,7 +641,7 @@ const Gpu* GetGpu() {
     static Gpu* gpu = [] {
         auto* g = new Gpu();
         if (bringUp(g)) return g;
-        // A failed bring-up keeps what it made: the process never asks again.
+        delete g;
         return static_cast<Gpu*>(nullptr);
     }();
     return gpu;

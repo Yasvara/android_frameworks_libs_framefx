@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "channel.h"
@@ -82,12 +83,16 @@ public:
 
     // Kelir's state on a target, for the status page; cheap when nothing changed.
     void reportKelir(const KelirTargetStatus& status);
+    void reportKelir(uint64_t proxyId, const KelirTargetStatus& status);
     // Lapis's state, for the status page; cheap when nothing changed.
     void reportLapis(const LapisStatus& status);
     // Upscaling's state, for the status page; cheap when nothing changed.
     void reportUpscale(const UpscaleStatus& status);
     // The video path's state, for the status page.
     void reportVideo(const VideoStatus& status);
+    void reportVideo(uint64_t proxyId, const VideoStatus& status);
+    // Removes a closed video proxy from arbitration and promotes the next best active proxy.
+    void unregisterVideo(uint64_t proxyId);
 
     // Runs `listener` on the watcher thread after each publication, off every present path.
     void listen(std::function<void(const Config&)> listener);
@@ -114,6 +119,13 @@ private:
     Engine();
     void watch();
     void publish(const uint8_t* snapshot);
+    void writeKelirLocked(const KelirTargetStatus& t);
+    void arbitrateVideoLocked();
+
+    struct VideoSlot {
+        VideoStatus status;
+        uint64_t seq = 0;
+    };
 
     std::once_flag once_;
     const std::string package_;
@@ -137,6 +149,12 @@ private:
     KelirTargetStatus kelirTarget_;
     LapisStatus lapisStatus_;
     UpscaleStatus upscaleStatus_;
+    std::unordered_map<uint64_t, VideoSlot> videoSlots_;
+    std::unordered_map<uint64_t, KelirTargetStatus> videoKelirTargets_;
+    uint64_t videoSeq_ = 0;
+    uint64_t activeVideoProxy_ = 0;
+    VideoStatus videoStatus_;
+    bool hasVideoStatus_ = false;
 };
 
 }  // namespace framefx

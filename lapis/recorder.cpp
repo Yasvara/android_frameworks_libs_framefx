@@ -12,6 +12,7 @@
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <framefx/alih.h>
+#include <link.h>
 #include <log/log.h>
 #include <sys/prctl.h>
 #include <sys/system_properties.h>
@@ -37,12 +38,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "lapis/hud.h"
-#include "lapis/hud_probe.h"
 #include "lapis/projection.h"
 #include "lapis/signals.h"
 #include "luwes/capture.h"
-#include "luwes/afme.h"
 #include "luwes/vulkan.h"
 #include "src/engine.h"
 #include "src/safety.h"
@@ -363,8 +361,6 @@ struct PipelineDesc {
     bool dynamicCompare = false;
     bool blend = false;
     bool stencilWrite = false;  // writes a reference value where it draws
-    uint32_t fragment = 0;  // the fragment shader's SPIR-V hash
-    uint8_t vertex = 0;     // kHudVertex* bits
 };
 
 // How a pipeline reads its vertices, for the survey's `atlas` word.
@@ -403,7 +399,6 @@ struct Record {
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorSet sets[kMaxSets] = {};
         std::vector<uint32_t> offsets[kMaxSets];
-        bool hud = false;  // sampled for Hide HUD: into Pass::hudConstants
         int tile = -1;     // the first into Pass::tiles[tile]
     };
     std::vector<FirstDraw> firstDraws;
@@ -414,12 +409,6 @@ struct Record {
     bool ignored = false;  // framefx's own; a game that begins it got the handle reused
     bool pastScene = false;  // the open pass drew its tonemap or reached its HUD
     VkPipelineLayout boundLayout = VK_NULL_HANDLE;  // of the last graphics descriptor bind
-    // Hide HUD: what each bound graphics set samples (kHudTex*), the draw being counted, and
-    // whether the skip table drops it.
-    uint8_t hudTextures[kMaxSets] = {};
-    uint32_t hudInstances = 1;
-    bool hudIndirect = false;
-    bool hudSkip = false;
     // Survey only, word `atlas`: the draw being counted.
     struct {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -462,8 +451,6 @@ struct Record {
     void clear() {
         ignored = false;
         pastScene = false;
-        std::fill(std::begin(hudTextures), std::end(hudTextures), 0);
-        hudSkip = false;
         events.clear();
         sets.clear();
         open = -1;
@@ -1276,26 +1263,11 @@ VKAPI_ATTR VkResult CreateGraphicsPipelines(VkDevice device, VkPipelineCache cac
                                               in->vertexAttributeDescriptionCount);
             gVertexLayouts[pipelines[i]] = std::move(layout);
         }
-        for (uint32_t k = 0; k < infos[i].stageCount; k++) {
-            if (infos[i].pStages[k].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
-            const auto hash = gModuleHashes.find(infos[i].pStages[k].module);
-            if (hash == gModuleHashes.end()) continue;
-            p.fragment = hash->second;
-            if (survey::enabled()) gFragmentOf[pipelines[i]] = hash->second;
-        }
-        // ---- Hide HUD: what the vertex layout says (UI quads: 2D positions, byte colours).
-        if (const VkPipelineVertexInputStateCreateInfo* in = infos[i].pVertexInputState) {
-            const uint32_t n = in->vertexAttributeDescriptionCount;
-            p.vertex = n == 0 ? kHudVertexNone : static_cast<uint8_t>(std::min<uint32_t>(n, kHudVertexAttributes));
-            for (uint32_t k = 0; k < n; k++) {
-                const VkVertexInputAttributeDescription& a = in->pVertexAttributeDescriptions[k];
-                if (a.format == VK_FORMAT_R8G8B8A8_UNORM || a.format == VK_FORMAT_B8G8R8A8_UNORM) {
-                    p.vertex |= kHudVertexColour8;
-                }
-                if (a.location == 0 &&
-                    (a.format == VK_FORMAT_R32G32_SFLOAT || a.format == VK_FORMAT_R16G16_SFLOAT)) {
-                    p.vertex |= kHudVertex2d;
-                }
+        if (survey::enabled()) {
+            for (uint32_t k = 0; k < infos[i].stageCount; k++) {
+                if (infos[i].pStages[k].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+                const auto hash = gModuleHashes.find(infos[i].pStages[k].module);
+                if (hash != gModuleHashes.end()) gFragmentOf[pipelines[i]] = hash->second;
             }
         }
         const VkPipelineViewportStateCreateInfo* vp = infos[i].pViewportState;
@@ -1732,56 +1704,30 @@ void keepNow(VkCommandBuffer cb, Record& r, const Keep& k, VkImage source) {
     }
 }
 
-// ---- Hide HUD: the presented frame's low-resolution copy, as its pass ends ---------------------
-
-// The image the open pass leaves for the cross-check's copy, once per frame; null if none.
-VkImage hudProbeTarget(const Record& r) {
-    if (!HudCapturing() || r.ignored || r.open < 0 || !r.events[r.open].isPass) return VK_NULL_HANDLE;
-    const Pass& p = r.events[r.open].pass;
-    const uint64_t pass = p.dynamic ? 0 : p.renderPass;
-    for (const Target& t : p.colors) {
-        if (!hud_probe::Wants(pass, t.format, p.width, p.height)) continue;
-        std::lock_guard lock(gLock);
-        const Image* i = imageOf(t.image);
-        const auto handle = gHandles.find(t.image);
-        if (i == nullptr || !(i->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || handle == gHandles.end()) {
-            continue;
-        }
-        return handle->second;
-    }
-    return VK_NULL_HANDLE;
-}
-
-// ------------------------------------------------------------------------------------------------
-
 void glassAtEnd(VkCommandBuffer cb, Record& r);
 
 VKAPI_ATTR void CmdEndRenderPass(VkCommandBuffer cb) {
     Record& r = recordOf(cb);
     Keep keep;
     const VkImage kept = keptAtEnd(r, &keep);
-    const VkImage probed = hudProbeTarget(r);
     r.open = -1;
     r.cut.armed = false;
     r.glass.armed = false;
     gNext.CmdEndRenderPass(cb);
     glassAtEnd(cb, r);
     if (kept != VK_NULL_HANDLE) keepNow(cb, r, keep, kept);
-    if (probed != VK_NULL_HANDLE) hud_probe::Record(cb, probed);
 }
 
 VKAPI_ATTR void CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* end) {
     Record& r = recordOf(cb);
     Keep keep;
     const VkImage kept = keptAtEnd(r, &keep);
-    const VkImage probed = hudProbeTarget(r);
     r.open = -1;
     r.cut.armed = false;
     r.glass.armed = false;
     gNext.CmdEndRenderPass2(cb, end);
     glassAtEnd(cb, r);
     if (kept != VK_NULL_HANDLE) keepNow(cb, r, keep, kept);
-    if (probed != VK_NULL_HANDLE) hud_probe::Record(cb, probed);
 }
 
 // Callers hold gLock.
@@ -1839,10 +1785,8 @@ VKAPI_ATTR void CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* inf
 
 VKAPI_ATTR void CmdEndRendering(VkCommandBuffer cb) {
     Record& r = recordOf(cb);
-    const VkImage probed = hudProbeTarget(r);
     r.open = -1;
     gNext.CmdEndRendering(cb);
-    if (probed != VK_NULL_HANDLE) hud_probe::Record(cb, probed);
 }
 
 VKAPI_ATTR void CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeline pipeline) {
@@ -1923,31 +1867,6 @@ VKAPI_ATTR void CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 enable) {
     gNext.CmdSetDepthTestEnable(cb, enable);
 }
 
-// ---- Hide HUD: what a draw samples ----------------------------------------------------------
-
-// Callers hold gLock. What `set` samples, as kHudTex* bits.
-uint8_t hudTextureBits(VkDescriptorSet set) {
-    const auto found = set == VK_NULL_HANDLE ? gSetImages.end() : gSetImages.find(set);
-    if (found == gSetImages.end()) return 0;
-    uint8_t bits = 0;
-    for (const auto& entry : found->second) {
-        const Image* i = imageOf(entry.second);
-        if (i == nullptr) continue;
-        if (IsDepthFormat(i->format)) {
-            bits |= kHudTexDepth;
-        } else if (i->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
-            bits |= kHudTexRenderTarget | (IsUntoned(i->format) ? kHudTexUntoned : 0);
-        } else {
-            bits |= kHudTexUploaded;
-            const bool single = i->format == VK_FORMAT_R8_UNORM || i->format == VK_FORMAT_A8_UNORM_KHR;
-            if (single && i->width >= 64) bits |= kHudTexSingleChannel;
-        }
-    }
-    return bits;
-}
-
-// ------------------------------------------------------------------------------------------------
-
 VKAPI_ATTR void CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint point,
                                       VkPipelineLayout layout, uint32_t first, uint32_t count,
                                       const VkDescriptorSet* sets, uint32_t dynamicCount,
@@ -1959,12 +1878,6 @@ VKAPI_ATTR void CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint po
         Record& r = recordOf(cb);
         for (uint32_t i = 0; i < count && first + i < kMaxSets; i++) r.bound[at][first + i] = sets[i];
         r.boundVersion[at]++;
-        if (at == 0 && HudCapturing()) {
-            std::lock_guard lock(gLock);
-            for (uint32_t i = 0; i < count && first + i < kMaxSets; i++) {
-                r.hudTextures[first + i] = hudTextureBits(sets[i]);
-            }
-        }
         if (at == 0) {
             r.boundLayout = layout;
             for (uint32_t i = 0; i < count && first + i < kMaxSets; i++) {
@@ -3995,74 +3908,9 @@ void maybeScanFonts() {
     std::thread(scanFontsNow).detach();
 }
 
-// ---- Hide HUD: capture a draw and look up whether it is skipped --------------------------------
-
-constexpr size_t kMaxHudDraws = 4096;
-
-void hudDraw(Record& r, Pass& p, uint32_t n) {
-    if (p.hudKey == 0) {
-        bool swapchain = false;
-        if (!p.colors.empty()) {
-            std::lock_guard lock(gLock);
-            const Image* i = imageOf(p.colors[0].image);
-            swapchain = i != nullptr && i->swapchain;
-        }
-        p.hudKey = HudPassKey(p, swapchain);
-    }
-    const uint64_t pipeline = reinterpret_cast<uint64_t>(r.graphics);
-    const HudLookup look = HudSkipTable().find(HudKey(p.hudKey, pipeline), p.draws);
-    r.hudSkip = look.skip;
-    if (look.skip) HudNoteSkipped();
-    if (p.hudDraws.size() < kMaxHudDraws) {
-        const bool test = r.pipeline.dynamicTest ? r.dynTest : r.pipeline.test;
-        const bool write = test && (r.pipeline.dynamicWrite ? r.dynWrite : r.pipeline.write);
-        const VkCompareOp op = r.pipeline.dynamicCompare ? r.dynCompare : r.pipeline.compare;
-        HudDraw d;
-        d.pipeline = pipeline;
-        d.index = p.draws;
-        d.elements = r.hudIndirect ? 0 : r.drawCount;
-        d.instances = r.hudIndirect ? n : r.hudInstances;
-        d.shader = r.pipeline.fragment;
-        d.state = static_cast<uint16_t>(
-                (r.pipeline.blend ? kDrawBlend : 0) | (test ? kDrawDepthTest : 0) |
-                (write ? kDrawDepthWrite : 0) | (r.pipeline.stencilWrite ? kDrawStencilWrite : 0) |
-                (test && op != VK_COMPARE_OP_ALWAYS ? kHudDepthCompare : 0) |
-                (r.indexed && !r.hudIndirect ? kHudIndexed : 0) | (r.hudIndirect ? kHudIndirect : 0));
-        for (int i = 0; i < kMaxSets; i++) {
-            if (r.bound[0][i] != VK_NULL_HANDLE) d.textures |= r.hudTextures[i];
-        }
-        const uint64_t area = static_cast<uint64_t>(p.width) * p.height;
-        const uint64_t scissor = static_cast<uint64_t>(r.scissor.width) * r.scissor.height;
-        d.scissor = area == 0 || scissor == 0 || scissor >= area
-                ? 255
-                : static_cast<uint8_t>(scissor * 255 / area);
-        d.vertex = r.pipeline.vertex;
-        p.hudDraws.push_back(d);
-    }
-    // A few draws a frame keep their uniform bytes, until each pair's camera is known.
-    if (!look.known && HudTakeSample()) {
-        Record::FirstDraw sample;
-        sample.event = r.open;
-        sample.draw = p.draws;
-        sample.pipeline = r.graphics;
-        sample.hud = true;
-        std::copy(std::begin(r.bound[0]), std::end(r.bound[0]), sample.sets);
-        for (int i = 0; i < kMaxSets; i++) sample.offsets[i] = r.dynamicOffsets[i];
-        r.firstDraws.push_back(std::move(sample));
-    }
-}
-
-// Whether the draw just counted is one Hide HUD drops: not forwarded, nothing else changes.
-bool hudSkips(VkCommandBuffer cb) {
-    return recordOf(cb).hudSkip;
-}
-
-// ------------------------------------------------------------------------------------------------
-
 void countDraw(VkCommandBuffer cb, uint32_t n) {
     tally(kDraw);
     Record& r = recordOf(cb);
-    r.hudSkip = false;
     if (r.ignored) return;
     if (r.glass.armed && r.open >= 0) {
         Split g;
@@ -4131,7 +3979,6 @@ void countDraw(VkCommandBuffer cb, uint32_t n) {
         for (int i = 0; i < kMaxSets; i++) first.offsets[i] = r.dynamicOffsets[i];
         r.firstDraws.push_back(std::move(first));
     }
-    if (r.open >= 0 && HudCapturing()) hudDraw(r, p, n);
     p.draws += n;
     const bool test = r.pipeline.dynamicTest ? r.dynTest : r.pipeline.test;
     const bool write = test && (r.pipeline.dynamicWrite ? r.dynWrite : r.pipeline.write);
@@ -4189,10 +4036,7 @@ VKAPI_ATTR void CmdDraw(VkCommandBuffer cb, uint32_t vertices, uint32_t instance
     record.indexed = false;
     record.firstElement = first;
     record.vertexOffset = 0;
-    record.hudInstances = instances;
-    record.hudIndirect = false;
     countDraw(cb, 1);
-    if (record.hudSkip) return;
     gNext.CmdDraw(cb, vertices, instances, first, firstInstance);
 }
 
@@ -4203,10 +4047,7 @@ VKAPI_ATTR void CmdDrawIndexed(VkCommandBuffer cb, uint32_t indices, uint32_t in
     record.indexed = true;
     record.firstElement = first;
     record.vertexOffset = offset;
-    record.hudInstances = instances;
-    record.hudIndirect = false;
     countDraw(cb, 1);
-    if (record.hudSkip) return;
     if (alihOn()) {
         const int64_t start = alihCostOn() ? nowNs() : 0;
         const bool drawn = alihDraw(cb, record, indices, instances, first, offset, firstInstance);
@@ -4223,26 +4064,20 @@ VKAPI_ATTR void CmdDrawIndexed(VkCommandBuffer cb, uint32_t indices, uint32_t in
 
 VKAPI_ATTR void CmdDrawIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
                                 uint32_t count, uint32_t stride) {
-    recordOf(cb).hudIndirect = true;
     countDraw(cb, count);
-    if (hudSkips(cb)) return;
     gNext.CmdDrawIndirect(cb, buffer, offset, count, stride);
 }
 
 VKAPI_ATTR void CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
                                        uint32_t count, uint32_t stride) {
-    recordOf(cb).hudIndirect = true;
     countDraw(cb, count);
-    if (hudSkips(cb)) return;
     gNext.CmdDrawIndexedIndirect(cb, buffer, offset, count, stride);
 }
 
 VKAPI_ATTR void CmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
                                      VkBuffer countBuffer, VkDeviceSize countOffset,
                                      uint32_t max, uint32_t stride) {
-    recordOf(cb).hudIndirect = true;
     countDraw(cb, 1);
-    if (hudSkips(cb)) return;
     gNext.CmdDrawIndirectCount(cb, buffer, offset, countBuffer, countOffset, max, stride);
 }
 
@@ -4250,9 +4085,7 @@ VKAPI_ATTR void CmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer buffer,
                                             VkDeviceSize offset, VkBuffer countBuffer,
                                             VkDeviceSize countOffset, uint32_t max,
                                             uint32_t stride) {
-    recordOf(cb).hudIndirect = true;
     countDraw(cb, 1);
-    if (hudSkips(cb)) return;
     gNext.CmdDrawIndexedIndirectCount(cb, buffer, offset, countBuffer, countOffset, max, stride);
 }
 
@@ -4501,7 +4334,7 @@ void collect(VkQueue queue, const VkCommandBuffer* cbs, uint32_t count) {
                 if (first.tile >= 0 && first.tile < static_cast<int>(s.pass.tiles.size())) {
                     resolveConstants(first, &s.pass.tiles[first.tile].constants);
                 } else {
-                    resolveConstants(first, first.hud ? &s.pass.hudConstants : &s.pass.constants);
+                    resolveConstants(first, &s.pass.constants);
                 }
             }
         }
@@ -4985,7 +4818,15 @@ bool ShowsAFrameBefore(const Frame& frame) {
 
 // Whether the game is a GL one drawn through ANGLE: its projections are GL's.
 bool GlClip() {
-    static const bool angle = luwes::afme::BehindAngle();
+    static const bool angle =
+            dl_iterate_phdr(
+                    [](dl_phdr_info* info, size_t, void*) {
+                        return info->dlpi_name != nullptr &&
+                                        std::strstr(info->dlpi_name, "libGLESv2_angle") != nullptr
+                                ? 1
+                                : 0;
+                    },
+                    nullptr) != 0;
     return angle;
 }
 
@@ -5631,7 +5472,6 @@ void onDevice(const framefx_vk_instance* instance, VkPhysicalDevice physical, Vk
             info.fn.load(device, instance->get_device_proc_addr);
     info.alihLoaded = alihOn() && instance->get_device_proc_addr != nullptr &&
             info.alih.load(device, instance->get_device_proc_addr);
-    hud_probe::OnDevice(device, instance->get_device_proc_addr, info.memory);
     std::lock_guard lock(gLock);
     gDevices[device] = info;
     gOn.store(true);
@@ -5640,7 +5480,6 @@ void onDevice(const framefx_vk_instance* instance, VkPhysicalDevice physical, Vk
 }
 
 void onDestroyDevice(VkDevice device) {
-    hud_probe::OnDestroyDevice(device);
     std::lock_guard lock(gLock);
     const auto found = gDevices.find(device);
     if (found == gDevices.end()) return;
@@ -5823,110 +5662,6 @@ PFN_vkVoidFunction intercept(VkDevice, const char* name, PFN_vkVoidFunction next
     return nullptr;
 }
 
-// ---- Hide HUD: labels, the skip table and the cross-check, once per present ------------------
-
-// Under gStateLock.
-struct HudPresent {
-    std::unique_ptr<HudLabeler> labeler;
-    const Frame* labelled = nullptr;  // the frame the labeler last ran on, for the survey
-    size_t labelledSteps = 0;
-    bool profileRead = false;
-    bool skipping = false;
-    HudCross cross = HudCross::kNone;
-};
-HudPresent gHud;
-
-// Callers hold gLock. The cross-check copies what the pass that draws the presented image leaves.
-void hudArmProbe(const Frame& frame, VkSwapchainKHR swapchain) {
-    const auto sc = gSwapchains.find(swapchain);
-    for (auto it = frame.steps.rbegin(); sc != gSwapchains.end() && it != frame.steps.rend(); ++it) {
-        if (!it->isPass || !it->pass.writes(frame.presented)) continue;
-        const Pass& p = it->pass;
-        for (const Target& t : p.colors) {
-            if (t.image != frame.presented) continue;
-            hud_probe::Arm(sc->second.device, p.dynamic ? 0 : p.renderPass, t.format, p.width,
-                           p.height, t.final);
-            return;
-        }
-    }
-    hud_probe::Disarm();
-}
-
-void hudPresent(State& s, const Frame& frame, const Roles& roles, VkSwapchainKHR swapchain) {
-    const std::string& package = Engine::get().package();
-    const bool hide = s.watch.config().lapis.hideHud;
-    const uint32_t skipped = HudFrameDone();
-    gHud.labelled = nullptr;
-    if (!hide && !survey::hudDraws()) {
-        if (HudCapturing()) {
-            SetHudCapturing(false);
-            hud_probe::Disarm();
-            if (gHud.labeler != nullptr) gHud.labeler->reset();
-            if (gHud.skipping) ALOGI("lapis %s: HUD draws no longer skipped", package.c_str());
-            gHud.skipping = false;
-        }
-        return;
-    }
-    SetHudCapturing(true);
-    if (gHud.labeler == nullptr) gHud.labeler = std::make_unique<HudLabeler>(&HudSkipTable());
-    HudLabeler& labeler = *gHud.labeler;
-    const std::string profile = luwes::AppCacheDir() + "/framefx-hud.profile";
-    if (!gHud.profileRead) {
-        gHud.profileRead = true;
-        std::string line;
-        if (android::base::ReadFileToString(profile, &line)) labeler.warm(line);
-        if (android::base::ReadFileToString(luwes::AppCacheDir() + "/framefx-hud.weights", &line)) {
-            ALOGI("lapis %s: HUD weights from the game's cache %s", package.c_str(),
-                  labeler.setWeights(line) ? "taken" : "refused: not this build's shape");
-        }
-    }
-    labeler.keepFeatures(survey::hudDraws());
-    const bool camera = s.tapped == swapchain && s.taps.camera.matrices;
-    hud_probe::Presented(camera, camera ? s.taps.camera.vp : nullptr);
-    HudGrid grid;
-    const bool haveGrid = hud_probe::Take(&grid);
-    {
-        std::lock_guard lock(gLock);
-        hudArmProbe(frame, swapchain);
-        HudFrameIn in;
-        in.frame = &frame;
-        in.images = &gImages;
-        in.roles = roles;
-        in.hideHud = hide;
-        in.skipped = skipped;
-        in.grid = haveGrid ? &grid : nullptr;
-        labeler.prepare(in);
-    }
-    const HudOutput& out = labeler.run();
-    gHud.labelled = &frame;
-    gHud.labelledSteps = frame.steps.size();
-    if (s.tapped == swapchain) s.taps.hudSkipped = out.skipping && out.applied;
-    if (out.skipping != gHud.skipping) {
-        ALOGI("lapis %s: %s; HUD draws covered %.2f, label confidence %.2f, %u table entries",
-              package.c_str(),
-              out.skipping ? "hiding the HUD by skipping its draws" : "HUD draws no longer skipped",
-              out.coverage, out.confidence, out.entries);
-        gHud.skipping = out.skipping;
-    }
-    if (out.cross != gHud.cross) {
-        static const char* kCross[] = {"no verdict", "agrees with the labels",
-                                       "still shows HUD while skipping",
-                                       "shows no HUD the labels find"};
-        ALOGI("lapis %s: the screen %s (HUD %.3f of it, %.3f left while skipping)",
-              package.c_str(), kCross[static_cast<int>(out.cross) & 3], out.hudShare,
-              out.residue);
-        gHud.cross = out.cross;
-    }
-    if (out.dirty) {
-        const std::string line = labeler.profile();
-        if (!line.empty() && android::base::WriteStringToFile(line + "\n", profile)) {
-            labeler.profileWritten();
-        }
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-
 void onPresent(VkQueue, const VkPresentInfoKHR* info) {
     if (survey::atlas()) flushTextDraws();
     if (alihOn()) alihPresent();
@@ -5972,12 +5707,6 @@ void onPresent(VkQueue, const VkPresentInfoKHR* info) {
         gSceneDepth.store(0, std::memory_order_relaxed);
         gWatchedPass.store(0, std::memory_order_relaxed);
         gWatchedShadow.store(0, std::memory_order_relaxed);
-        if (HudCapturing()) {
-            SetHudCapturing(false);
-            hud_probe::Disarm();
-            if (gHud.labeler != nullptr) gHud.labeler->reset();
-            gHud.skipping = false;
-        }
         {
             std::lock_guard lock(gLock);
             if (gSplit.pass != VK_NULL_HANDLE) {
@@ -6234,11 +5963,27 @@ void onPresent(VkQueue, const VkPresentInfoKHR* info) {
                 taps.scene.orientation =
                         SceneOrientation(frame, gImages, roles, &taps.scene.orientationExact);
             }
-            if (roles.geometry >= 0 && !taps.scene.upright) {
-                const Pass& g = frame.steps[roles.geometry].pass;
-                taps.scene.region = DrawnRegion(g.viewportX, g.viewportY, g.viewportWidth,
-                                                g.viewportHeight, taps.scene.width,
-                                                taps.scene.height);
+            if (!taps.scene.upright) {
+                const Pass* regionPass = nullptr;
+                for (auto it = frame.steps.rbegin(); it != frame.steps.rend(); ++it) {
+                    if (it->isPass && it->pass.writes(roles.scene)) {
+                        regionPass = &it->pass;
+                        break;
+                    }
+                }
+                if (regionPass == nullptr && roles.geometry >= 0) {
+                    regionPass = &frame.steps[roles.geometry].pass;
+                }
+                // Only crop to a dynamic-resolution sub-viewport when that pass actually targeted a
+                // full-size attachment matching `taps.scene`; never crop a full-res scene using a
+                // half-res depth/geometry pass's viewport (e.g. CarX Street 839x387 vs 1678x775).
+                if (regionPass != nullptr && regionPass->width == taps.scene.width &&
+                    regionPass->height == taps.scene.height) {
+                    taps.scene.region = DrawnRegion(regionPass->viewportX, regionPass->viewportY,
+                                                    regionPass->viewportWidth,
+                                                    regionPass->viewportHeight, taps.scene.width,
+                                                    taps.scene.height);
+                }
             }
             if (roles.depthStored) Tappable(frame, roles.depth, &taps.depth);
             glassTaps(&taps);
@@ -6260,7 +6005,6 @@ void onPresent(VkQueue, const VkPresentInfoKHR* info) {
         s.tapped = swapchain;
     }
     s.classifyUs.push_back(static_cast<uint32_t>((nowNs() - start) / 1000));
-    hudPresent(s, frame, roles, swapchain);
     if (engaged && !s.engaged) {
         std::lock_guard lock(gLock);
         logRoles(roles, frame);
@@ -6336,53 +6080,6 @@ Calls calls() {
     c.submit2 = gCalls[kSubmit2].load(std::memory_order_relaxed);
     c.execute = gCalls[kExecute].load(std::memory_order_relaxed);
     return c;
-}
-
-std::vector<std::string> hudSurveyLines(const Frame& frame, size_t step) {
-    std::vector<std::string> lines;
-    if (gHud.labeler == nullptr || gHud.labelled != &frame ||
-        gHud.labelledSteps != frame.steps.size()) {
-        return lines;
-    }
-    const HudLabeler& l = *gHud.labeler;
-    const size_t features = HudLabeler::featureCount();
-    const uint32_t end = l.firstDraw(step + 1);
-    static const char kLabel[] = {'S', 'P', 'H', 'W'};
-    for (uint32_t i = l.firstDraw(step); i < end && i < l.draws().size(); i++) {
-        const HudDraw& d = l.draws()[i];
-        std::string line = StringPrintf(
-                "survey     hud d%u %c%02d w%c p=%" PRIx64 " n=%u i=%u s=%08x st=%x t=%x v=%x sc=%u",
-                d.index, kLabel[l.labels()[i] & 3],
-                std::min(99, static_cast<int>(l.confidences()[i] * 100)),
-                kLabel[l.weakLabels()[i] & 3], d.pipeline, d.elements, d.instances, d.shader,
-                d.state, d.textures, d.vertex, d.scissor);
-        if (l.features().size() >= (i + 1) * features) {
-            line += " f=";
-            for (size_t f = 0; f < features; f++) {
-                StringAppendF(&line, f == 0 ? "%.3g" : ",%.3g", l.features()[i * features + f]);
-            }
-        }
-        lines.push_back(std::move(line));
-    }
-    return lines;
-}
-
-std::string hudSurveySummary(const Frame& frame) {
-    if (gHud.labeler == nullptr || gHud.labelled != &frame ||
-        gHud.labelledSteps != frame.steps.size()) {
-        return "";
-    }
-    const HudOutput& o = gHud.labeler->last();
-    std::string names;
-    for (size_t f = 0; f < HudLabeler::featureCount(); f++) {
-        names += (f == 0 ? "" : ",") + HudLabeler::featureName(f);
-    }
-    return StringPrintf("survey   hud: skipping %d applied %d coverage %.2f confidence %.2f labels "
-                        "S%u P%u H%u W%u cross %d share %.3f residue %.3f entries %u unsampled "
-                        "%u features %s",
-                        o.skipping, o.applied, o.coverage, o.confidence, o.labelled[0],
-                        o.labelled[1], o.labelled[2], o.labelled[3], static_cast<int>(o.cross),
-                        o.hudShare, o.residue, o.entries, o.unsampled, names.c_str());
 }
 
 void forEachMapping(const std::function<void(const uint8_t*, size_t, uint32_t)>& fn) {

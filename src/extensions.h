@@ -47,10 +47,17 @@ struct Granted {
     // transformFeedback and ray-tracing position fetch, beside rays: the game's geometry for
     // src/rays.h, its triangles readable where a ray meets them.
     bool capture = false;
+    // Adreno 825 / modern Vulkan capabilities for clean-room AFME & Luwes compute/sampling.
+    bool opticalFlow = false;      // VK_NV_optical_flow
+    bool subgroupControl = false;  // VK_EXT_subgroup_size_control (wave-64 lock)
+    bool cubicWeights = false;     // VK_QCOM_filter_cubic_weights (HW Catmull-Rom TP)
+    bool tileProperties = false;   // VK_QCOM_tile_properties
+    bool storeOpNone = false;      // VK_QCOM_render_pass_store_ops
 
     bool any() const {
         return queuePriority != 0 || deviceFault || astcDecode || pipelineFeedback || shading ||
-                rays;
+                rays || opticalFlow || subgroupControl || cubicWeights || tileProperties ||
+                storeOpNone;
     }
 };
 
@@ -87,6 +94,10 @@ class DeviceRequest {
     VkPhysicalDeviceBufferDeviceAddressFeatures address_;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback_;
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR fetch_;
+    VkPhysicalDeviceOpticalFlowFeaturesNV opticalFlow_;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroupControl_;
+    VkPhysicalDeviceCubicWeightsFeaturesQCOM cubicWeights_;
+    VkPhysicalDeviceTilePropertiesFeaturesQCOM tileProperties_;
 };
 
 void onDevice(const framefx_vk_instance& in, VkDevice device, const Granted& granted);

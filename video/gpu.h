@@ -7,6 +7,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -23,7 +24,8 @@ namespace framefx::video {
     X(DestroySamplerYcbcrConversion) X(CreateDescriptorSetLayout)                           \
     X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout)          \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateGraphicsPipelines)                 \
-    X(DestroyPipeline) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer)        \
+    X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache)                       \
+    X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer)                           \
     X(DestroyFramebuffer) X(CreateDescriptorPool) X(DestroyDescriptorPool)                  \
     X(AllocateDescriptorSets) X(FreeDescriptorSets) X(UpdateDescriptorSets)                 \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers)                    \
@@ -39,21 +41,43 @@ namespace framefx::video {
     X(CmdClearColorImage) X(CmdClearDepthStencilImage)
 
 struct Gpu {
+    static constexpr uint32_t kMaxQueues = 2;
+
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
+    VkQueue queues[kMaxQueues] = {};
+    uint32_t queueCount = 0;
     uint32_t family = UINT32_MAX;
     VkPhysicalDeviceMemoryProperties memory = {};
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     float timestampPeriod = 0.0f;  // 0: no timing
-    bool motion = false;           // compute subgroups of the 64 lanes motion.comp runs a block on
-    bool opticalFlow = false;      // enabled on the device, for AFME
+    bool motion = false;           // compute subgroups or hardware VK_NV_optical_flow available
+    bool computeMotion = false;    // compute subgroups of the 64 lanes motion.comp runs a block on
+    bool opticalFlow = false;      // Adreno hardware VK_NV_optical_flow available (clean-room)
+    bool requireSubgroup64 = false;
+    uint32_t ofMinWidth = 64;
+    uint32_t ofMinHeight = 64;
+    uint32_t ofMaxWidth = 4096;
+    uint32_t ofMaxHeight = 4096;
+    uint32_t ofGridMask = VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV;
     VkInstance instance = VK_NULL_HANDLE;
-    // Every decoder in the process submits to the one queue.
-    mutable std::mutex queueLock;
+    // Per-queue lock so concurrent decoders distribute submissions across queues.
+    mutable std::mutex queueLocks[kMaxQueues];
+    mutable std::atomic<uint32_t> nextQueue{0};
+
+    uint32_t pickQueue() const {
+        return queueCount > 1 ? (nextQueue.fetch_add(1, std::memory_order_relaxed) % queueCount)
+                              : 0;
+    }
 
 #define DECLARE(name) PFN_vk##name name = nullptr;
     VIDEO_VK(DECLARE)
 #undef DECLARE
+    // Optional VK_NV_optical_flow entry points (loaded when opticalFlow == true).
+    PFN_vkCreateOpticalFlowSessionNV CreateOpticalFlowSessionNV = nullptr;
+    PFN_vkDestroyOpticalFlowSessionNV DestroyOpticalFlowSessionNV = nullptr;
+    PFN_vkBindOpticalFlowSessionImageNV BindOpticalFlowSessionImageNV = nullptr;
+    PFN_vkCmdOpticalFlowExecuteNV CmdOpticalFlowExecuteNV = nullptr;
 };
 
 // An image of the device's own memory, with a view of its one level.

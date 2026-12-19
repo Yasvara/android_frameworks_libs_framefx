@@ -75,12 +75,14 @@ void main() {
     vec2 at = vec2(0.0);
     if (frame.control.x > 0.5 && z < kSky) {
         vec4 w = frame.inverse * vec4(ndcOf(uv), frame.depth.x + frame.depth.y / max(z, 1e-4), 1.0);
-        vec4 c = frame.previous * vec4(w.xyz / w.w, 1.0);
-        if (c.w > 1e-4) {
-            at = uvOf(c.xy / c.w);
-            if (all(greaterThanEqual(at, vec2(0.0))) && all(lessThanEqual(at, vec2(1.0)))) {
-                vec4 last = textureLod(lastVisibility, at, 0.0);
-                if (abs(last.z - c.w) < 0.03 * c.w + 0.05) frames = last.w;
+        if (abs(w.w) > 1e-4) {
+            vec4 c = frame.previous * vec4(w.xyz / w.w, 1.0);
+            if (c.w > 1e-4) {
+                at = uvOf(c.xy / c.w);
+                if (all(greaterThanEqual(at, vec2(0.0))) && all(lessThanEqual(at, vec2(1.0)))) {
+                    vec4 last = textureLod(lastVisibility, at, 0.0);
+                    if (abs(last.z - c.w) < 0.03 * c.w + 0.05) frames = last.w;
+                }
             }
         }
     }

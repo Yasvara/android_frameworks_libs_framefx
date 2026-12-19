@@ -109,17 +109,32 @@ bool SnapshotChannel(const uint8_t* shared, uint8_t* out) {
 bool DecodeLuwes(const uint8_t* d, size_t length, LuwesSettings* out) {
     if (d == nullptr || length != kLuwesSectionSize) return false;
     const uint8_t multiplier = d[1];
-    if (d[0] != kLuwesMajor ||
-        (multiplier != 0 && (multiplier < kMinMultiplier || multiplier > kMaxMultiplier)) ||
-        d[2] > static_cast<uint8_t>(Mode::kInterpolate) ||
-        (d[3] & ~(kLuwesHudProtection | kLuwesOwnEngine)) != 0 ||
-        ReadU32(d + 4) != 0) {
+    const uint8_t flags = d[3];
+    const uint8_t targetFps = d[4];
+    constexpr uint8_t kKnownFlags =
+            kLuwesHudProtection | kLuwesOwnEngine | kLuwesPacingTarget | kLuwesCapReal;
+    if (d[0] != kLuwesMajor || d[2] > static_cast<uint8_t>(Mode::kDynamic) ||
+        (flags & ~kKnownFlags) != 0 || d[5] != 0 || d[6] != 0 || d[7] != 0) {
         return false;
+    }
+    const bool targetMode = (flags & kLuwesPacingTarget) != 0;
+    if (targetMode) {
+        if (multiplier != 0 || targetFps < kMinTargetFps || targetFps > kMaxTargetFps) {
+            return false;
+        }
+    } else {
+        if ((flags & kLuwesCapReal) != 0 || targetFps != 0 ||
+            (multiplier != 0 && (multiplier < kMinMultiplier || multiplier > kMaxMultiplier))) {
+            return false;
+        }
     }
     out->multiplier = multiplier;
     out->mode = static_cast<Mode>(d[2]);
-    out->hudProtection = (d[3] & kLuwesHudProtection) != 0;
-    out->ownEngine = (d[3] & kLuwesOwnEngine) != 0;
+    out->hudProtection = (flags & kLuwesHudProtection) != 0;
+    out->ownEngine = (flags & kLuwesOwnEngine) != 0;
+    out->pacing = targetMode ? PacingMode::kTargetFps : PacingMode::kMultiplier;
+    out->targetFps = targetMode ? targetFps : 0;
+    out->capReal = targetMode && (flags & kLuwesCapReal) != 0;
     return true;
 }
 
@@ -178,7 +193,8 @@ bool DecodeVideo(const uint8_t* d, size_t length, VideoSettings* out) {
     }
     out->motionHz = d[1];
     out->upscale = (d[2] & kVideoUpscale) != 0;
-    out->afme = (d[2] & kVideoAfme) != 0;
+    // Keep kVideoAfme accepted on the wire for Pentas ABI compatibility, mapped to own motion.
+    out->afme = false;
     out->smoothness = static_cast<float>(d[3]) / 255.0f;
     out->displayLong = ReadU16(d + 4);
     out->displayShort = ReadU16(d + 6);
@@ -226,7 +242,8 @@ void EncodeLuwesStatus(const LuwesStatus& s, uint8_t* out) {
     putF32(out + 16, s.presentedFps);
     putF32(out + 20, s.panelHz);
     putU32(out + 24, s.framesGenerated);
-    out[28] = s.scene ? kLuwesStatusScene : 0;
+    out[28] = (s.scene ? kLuwesStatusScene : 0) |
+              (s.hwOpticalFlow ? kLuwesStatusHwOpticalFlow : 0);
 }
 
 void EncodeKelirStatus(const KelirStatus& s, uint8_t* out) {
@@ -265,7 +282,8 @@ void EncodeVideoStatus(const VideoStatus& s, uint8_t* out) {
     putF32(out + 32, s.presentedFps);
     putU32(out + 36, s.generated);
     putU16(out + 40, static_cast<uint16_t>(std::min<uint32_t>(s.delayUs / 100, 0xffff)));
-    out[42] = (s.upscaled ? kVideoStatusUpscaled : 0) | (s.superres ? kVideoStatusSuperres : 0);
+    out[42] = (s.upscaled ? kVideoStatusUpscaled : 0) | (s.superres ? kVideoStatusSuperres : 0) |
+              (s.hwOpticalFlow ? kVideoStatusHwOpticalFlow : 0);
 }
 
 void StatusPage::attach(uint8_t* page) {

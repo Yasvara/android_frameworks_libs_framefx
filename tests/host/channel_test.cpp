@@ -157,7 +157,7 @@ TEST(Channel, FailedDecodeLeavesTheOutputAlone) {
 
 TEST(Luwes, AcceptsEveryValidSetting) {
     for (int multiplier : {0, 2, 3, 4}) {
-        for (int mode : {0, 1}) {
+        for (int mode : {0, 1, 2}) {
             for (int flags : {0, 1, 2, 3}) {
                 const uint8_t d[] = {1, static_cast<uint8_t>(multiplier),
                                      static_cast<uint8_t>(mode), static_cast<uint8_t>(flags),
@@ -168,10 +168,27 @@ TEST(Luwes, AcceptsEveryValidSetting) {
                 EXPECT_EQ(static_cast<Mode>(mode), s.mode);
                 EXPECT_EQ((flags & 1) != 0, s.hudProtection);
                 EXPECT_EQ((flags & 2) != 0, s.ownEngine);
+                EXPECT_EQ(PacingMode::kMultiplier, s.pacing);
                 EXPECT_EQ(multiplier != 0, s.on());
             }
         }
     }
+    // Target FPS mode (uncapped and capReal) with Dynamic mode
+    const uint8_t targetUncapped[] = {1, 0, 2, kLuwesHudProtection | kLuwesPacingTarget, 120, 0, 0, 0};
+    LuwesSettings t;
+    ASSERT_TRUE(DecodeLuwes(targetUncapped, sizeof(targetUncapped), &t));
+    EXPECT_TRUE(t.on());
+    EXPECT_EQ(PacingMode::kTargetFps, t.pacing);
+    EXPECT_EQ(Mode::kDynamic, t.mode);
+    EXPECT_EQ(120, t.targetFps);
+    EXPECT_FALSE(t.capReal);
+
+    const uint8_t targetCapped[] = {1, 0, 1, kLuwesHudProtection | kLuwesPacingTarget | kLuwesCapReal, 90, 0, 0, 0};
+    ASSERT_TRUE(DecodeLuwes(targetCapped, sizeof(targetCapped), &t));
+    EXPECT_TRUE(t.on());
+    EXPECT_EQ(PacingMode::kTargetFps, t.pacing);
+    EXPECT_EQ(90, t.targetFps);
+    EXPECT_TRUE(t.capReal);
 }
 
 TEST(Luwes, RejectsAnythingElse) {
@@ -187,7 +204,9 @@ TEST(Luwes, RejectsAnythingElse) {
         uint8_t value;
     };
     for (const Case& k : {Case{"major", 0, 2}, Case{"multiplier 1", 1, 1},
-                          Case{"multiplier 5", 1, 5}, Case{"mode", 2, 2}, Case{"flags", 3, 4},
+                          Case{"multiplier 5", 1, 5}, Case{"mode", 2, 3}, Case{"flags", 3, 16},
+                          Case{"capReal without target", 3, kLuwesCapReal},
+                          Case{"targetFps in mult mode", 4, 60},
                           Case{"reserved", 7, 1}}) {
         uint8_t d[sizeof(good)];
         memcpy(d, good, sizeof(d));

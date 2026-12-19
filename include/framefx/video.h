@@ -50,6 +50,8 @@ typedef struct framefx_video_api {
     void (*close)(framefx_video* video);
     // Nonzero while the frames are shown large enough to be worth the decoder's own SR filter.
     int32_t (*superres)(framefx_video* video);
+    // Flushes pending queued frames and resets motion/pacing history on seek or codec flush.
+    void (*flush)(framefx_video* video);
 } framefx_video_api;
 
 typedef const framefx_video_api* (*framefx_video_entry_fn)(uint32_t abi);

@@ -26,6 +26,9 @@ public:
     void take(ANativeWindow* window) {
         if (window == nullptr || unthrottled_) return;
         unthrottled_ = native_window_set_producer_throttling_enabled(window, false) == 0;
+        // Request peak refresh rate while frame generation is active so Android's
+        // FrameRateCategoryRate does not drop the panel to 60/90 Hz mid-game.
+        native_window_set_frame_rate(window, 120.0f, 0, 0);
     }
 
     // Desired present time of the window's next queue; 0 for as soon as possible.
@@ -85,6 +88,7 @@ public:
         pending_.clear();
         if (window != nullptr && unthrottled_) {
             native_window_set_producer_throttling_enabled(window, true);
+            native_window_set_frame_rate(window, 0.0f, 0, 0);
         }
         unthrottled_ = false;
     }

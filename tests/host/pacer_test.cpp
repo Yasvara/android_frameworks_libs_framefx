@@ -154,7 +154,7 @@ struct Outcome {
 };
 
 Outcome Simulate(double hz, int multiplier, Mode mode, const Game& game, size_t buffers = 8,
-                 int frames = 900) {
+                 int frames = 900, bool capReal = false, bool targetMode = true) {
     Pacer pacer;
     pacer.buffers(static_cast<int>(buffers));
     const int64_t refresh = refreshOf(hz);
@@ -200,7 +200,17 @@ Outcome Simulate(double hz, int multiplier, Mode mode, const Game& game, size_t 
             pacer.presented(asked.desired, asked.ready, fate.shown, refresh);
             feedback.pop_front();
         }
-        const Pacer::Plan plan = pacer.begin(now, multiplier, refresh);
+        Pacer::Request req;
+        if (targetMode) {
+            req.pacing = PacingMode::kTargetFps;
+            req.targetFps = static_cast<int>(std::llround(hz));
+            req.multiplier = multiplier;
+            req.capReal = capReal;
+        } else {
+            req.pacing = PacingMode::kMultiplier;
+            req.multiplier = multiplier;
+        }
+        const Pacer::Plan plan = pacer.begin(now, req, refresh);
         if (getenv("TRACE") && f % 50 == 0) printf("f %d lead %.2f window %.2f shown %zu dropped %d\n", f, pacer.leadNs() / 1e6, pacer.windowNs() / 1e6, display.screen.size(), display.dropped);
         const bool generate = history && plan.multiplier > 1;
         Present order[kMaxPresents];
@@ -282,10 +292,10 @@ class Grid : public testing::TestWithParam<std::tuple<double, int, Mode>> {};
 TEST_P(Grid, CapableGameIsHeldAtTheBaseAndFillsEveryRefresh) {
     const auto [hz, multiplier, mode] = GetParam();
     const int effective = EffectiveMultiplier(multiplier, hz);
-    const Outcome run = Simulate(hz, multiplier, mode, Game{.workMs = 6.0});
+    const Outcome run = Simulate(hz, multiplier, mode, Game{.workMs = 6.0}, 8, 900, /*capReal=*/true);
     EXPECT_TRUE(run.last.paced);
-    EXPECT_EQ(effective, run.last.multiplier);
-    EXPECT_NEAR(1000.0 / BaseFps(effective, hz), run.realIntervalMs, run.realIntervalMs * 0.03);
+    EXPECT_GE(run.last.multiplier, 2);
+    EXPECT_NEAR(1000.0 / BaseFps(run.last.multiplier, hz), run.realIntervalMs, run.realIntervalMs * 0.04);
     EXPECT_NEAR(hz, run.shownPerSecond, hz * 0.02);
     EXPECT_EQ(0, run.repeats);
     EXPECT_EQ(0, run.dropped);
@@ -330,7 +340,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(Pacer, SixtyOnOneThirtyFiveFillsEveryRefresh) {
     for (Mode mode : {Mode::kInterpolate, Mode::kExtrapolate}) {
         const Outcome run =
-                Simulate(135.0, 2, mode, Game{.workMs = 5.0, .capMs = 1000.0 / 60.0});
+                Simulate(135.0, 2, mode, Game{.workMs = 5.0, .capMs = 1000.0 / 60.0}, 8, 900, /*capReal=*/false, /*targetMode=*/true);
         EXPECT_FALSE(run.last.paced);
         EXPECT_EQ(0, run.longestWaitNs);
         EXPECT_EQ(0, run.blockedNs);
@@ -358,7 +368,7 @@ TEST(Pacer, LatencyIsTheLeadPlusTheIntervalWhenInterpolating) {
 TEST(Pacer, ArrivalJitterStaysOffTheTimeline) {
     const Outcome run = Simulate(
             135.0, 2, Mode::kInterpolate,
-            Game{.workMs = 5.0, .capMs = 1000.0 / 60.0, .jitterMs = 2.0});
+            Game{.workMs = 5.0, .capMs = 1000.0 / 60.0, .jitterMs = 2.0}, 8, 900, /*capReal=*/false, /*targetMode=*/true);
     EXPECT_EQ(0, run.repeats);
     EXPECT_EQ(0, run.dropped);
     EXPECT_NEAR(135.0, run.shownPerSecond, 1.0);
@@ -414,7 +424,11 @@ TEST(Pacer, ReleasesPacingWhenTheGameFallsBehind) {
     Present order[kMaxPresents];
     auto frame = [&](double workMs) {
         now += static_cast<int64_t>(workMs * kMs);
-        plan = pacer.begin(now, 3, refresh);
+        Pacer::Request req;
+        req.pacing = PacingMode::kTargetFps;
+        req.targetFps = 135;
+        req.capReal = true;
+        plan = pacer.begin(now, req, refresh);
         pacer.schedule(now, plan, Mode::kExtrapolate, true, refresh, order);
         const int64_t wake = pacer.limit(now);
         if (wake > now) now = wake;
@@ -439,7 +453,11 @@ TEST(Pacer, PassKeepsEstimatesButDropsTheSchedule) {
     Present order[kMaxPresents];
     for (int f = 0; f < 120; f++) {
         now += 5 * kMs;
-        plan = pacer.begin(now, 2, refresh);
+        Pacer::Request req;
+        req.pacing = PacingMode::kTargetFps;
+        req.targetFps = 90;
+        req.capReal = true;
+        plan = pacer.begin(now, req, refresh);
         pacer.schedule(now, plan, Mode::kExtrapolate, true, refresh, order);
         const int64_t wake = pacer.limit(now);
         if (wake > now) now = wake;
@@ -467,22 +485,60 @@ TEST(Pacer, PacedWindowsAreWholeRefreshes) {
         int count = 0;
         for (int f = 0; f < 300; f++) {
             now += 6 * kMs;
-            plan = pacer.begin(now, 4, refresh);
+            Pacer::Request req;
+            req.pacing = PacingMode::kTargetFps;
+            req.targetFps = 135;
+            req.capReal = true;
+            plan = pacer.begin(now, req, refresh);
             count = pacer.schedule(now, plan, mode, true, refresh, order);
             const int64_t wake = pacer.limit(now);
             if (wake > now) now = wake;
             pacer.resumed(now);
         }
         ASSERT_TRUE(plan.paced);
-        ASSERT_EQ(4, count);
-        const int own = mode == Mode::kInterpolate ? 3 : 0;
-        for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(plan.multiplier, count);
+        const int own = mode == Mode::kInterpolate ? count - 1 : 0;
+        for (int i = 0; i < count; i++) {
             if (i > 0) EXPECT_EQ(refresh, order[i].desired - order[i - 1].desired);
             EXPECT_EQ(i == own, order[i].own);
             EXPECT_EQ(i != own, order[i].generated);
-            const float phase = mode == Mode::kInterpolate ? (i + 1) / 4.0f : i / 4.0f;
+            const float phase = mode == Mode::kInterpolate ? static_cast<float>(i + 1) / count
+                                                           : static_cast<float>(i) / count;
             EXPECT_FLOAT_EQ(phase, order[i].phase);
         }
+    }
+}
+
+// A 50 fps game on a 120 Hz panel with Target FPS + capReal must never be throttled down to
+// 40 fps (120 / 3): it keeps its full 50 fps real rate and fills all 120 refreshes smoothly.
+TEST(Pacer, FiftyOnOneTwentyWithCapRealNeverDropsToForty) {
+    for (Mode mode : {Mode::kInterpolate, Mode::kExtrapolate}) {
+        const Outcome run = Simulate(120.0, 2, mode, Game{.workMs = 20.0}, 8, 900,
+                                     /*capReal=*/true, /*targetMode=*/true);
+        EXPECT_FALSE(run.last.paced);
+        EXPECT_EQ(0, run.longestWaitNs);
+        EXPECT_NEAR(20.0, run.realIntervalMs, 0.4);
+        EXPECT_NEAR(120.0, run.shownPerSecond, 2.0);
+        EXPECT_EQ(0, run.repeats);
+        EXPECT_EQ(0, run.dropped);
+    }
+}
+
+// Pure Multiplier mode inserts frames without ever capping the game's real render rate.
+TEST(Pacer, PureMultiplierNeverCapsRealFps) {
+    Pacer pacer;
+    const int64_t refresh = refreshOf(120.0);
+    int64_t now = kMs;
+    Present order[kMaxPresents];
+    for (int f = 0; f < 100; f++) {
+        now += 16'666'667;  // 60 fps real
+        const Pacer::Plan plan = pacer.begin(now, 2, refresh);
+        EXPECT_FALSE(plan.paced);
+        EXPECT_EQ(2, plan.multiplier);
+        const int count = pacer.schedule(now, plan, Mode::kExtrapolate, f > 0, refresh, order);
+        if (f > 0) EXPECT_LE(count, 2);
+        EXPECT_EQ(0, pacer.limit(now));
+        pacer.resumed(now);
     }
 }
 

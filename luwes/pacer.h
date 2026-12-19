@@ -61,12 +61,22 @@ struct Present {
 // of its own.
 class Pacer {
 public:
+    struct Request {
+        int multiplier = 0;
+        PacingMode pacing = PacingMode::kMultiplier;
+        int targetFps = 0;
+        bool capReal = false;
+    };
+
     struct Plan {
-        int multiplier = 1;  // presents per real frame at the base
-        bool paced = false;  // the game reaches the base: the limiter holds it there
+        int multiplier = 1;  // presents per real frame
+        bool paced = false;  // the limiter holds the real rate at the base (Target FPS + capReal)
+        PacingMode pacing = PacingMode::kMultiplier;
+        int targetFps = 0;
     };
 
     // A real frame arrived at `now`.
+    Plan begin(int64_t now, const Request& req, int64_t refreshNs);
     Plan begin(int64_t now, int multiplier, int64_t refreshNs);
 
     // The frame went out untouched; keep the estimates, drop the schedule.

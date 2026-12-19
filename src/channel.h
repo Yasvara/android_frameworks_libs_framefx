@@ -51,11 +51,19 @@ struct LuwesSettings {
     Mode mode = Mode::kExtrapolate;
     bool hudProtection = true;
     bool ownEngine = false;  // Luwes's own motion even where Qualcomm AFME runs
+    PacingMode pacing = PacingMode::kMultiplier;
+    int targetFps = 0;
+    bool capReal = false;    // optional base-FPS limiter in Target FPS mode for power saving
 
-    bool on() const { return multiplier >= kMinMultiplier; }
+    bool on() const {
+        return pacing == PacingMode::kTargetFps
+                       ? (targetFps >= kMinTargetFps && targetFps <= kMaxTargetFps)
+                       : (multiplier >= kMinMultiplier);
+    }
     bool operator==(const LuwesSettings& o) const {
         return multiplier == o.multiplier && mode == o.mode && hudProtection == o.hudProtection &&
-                ownEngine == o.ownEngine;
+                ownEngine == o.ownEngine && pacing == o.pacing && targetFps == o.targetFps &&
+                capReal == o.capReal;
     }
     bool operator!=(const LuwesSettings& o) const { return !(*this == o); }
 };
@@ -201,7 +209,8 @@ struct LuwesStatus {
     float presentedFps = 0.0f;
     float panelHz = 0.0f;
     uint32_t framesGenerated = 0;
-    bool scene = false;  // generating on the game's scene before its HUD
+    bool scene = false;          // generating on the game's scene before its HUD
+    bool hwOpticalFlow = false;  // clean-room Adreno VK_NV_optical_flow active
 };
 
 // Encodes the Luwes status block (kLuwesStatusSize bytes).
@@ -246,6 +255,17 @@ struct VideoStatus {
     uint32_t delayUs = 0;
     bool upscaled = false;
     bool superres = false;
+    bool hwOpticalFlow = false;
+
+    bool operator==(const VideoStatus& o) const {
+        return state == o.state && reason == o.reason && sourceWidth == o.sourceWidth &&
+                sourceHeight == o.sourceHeight && width == o.width && height == o.height &&
+                fps == o.fps && gpuNs == o.gpuNs && frames == o.frames && dropped == o.dropped &&
+                appliedRevision == o.appliedRevision && presentedFps == o.presentedFps &&
+                generated == o.generated && delayUs == o.delayUs && upscaled == o.upscaled &&
+                superres == o.superres && hwOpticalFlow == o.hwOpticalFlow;
+    }
+    bool operator!=(const VideoStatus& o) const { return !(*this == o); }
 };
 
 // Encodes the Video status block (kVideoStatusSize bytes).

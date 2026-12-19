@@ -69,9 +69,10 @@ VULKAN = [
     ("kHintFrag", "hint.frag", "", "spirv1.0"),
     ("kDenseFrag", "dense.frag", "", "spirv1.0"),
     ("kSplatComp", "splat.comp", "", "spirv1.0"),
+    ("kOfRefineComp", "of_refine.comp", "", "spirv1.0"),
 ]
 
-GLES = ["fullscreen.vert", "pyramid.frag", "motion.comp", "output.frag", "upscale.frag", "hud.frag"]
+GLES = ["fullscreen.vert", "pyramid.frag", "motion.comp", "output.frag", "upscale.frag", "hud.frag", "of_refine.comp"]
 
 # Kelir: Luwes's output pass and Kelir's own share a push block, Kelir's frame constants after
 # the first 64 bytes.

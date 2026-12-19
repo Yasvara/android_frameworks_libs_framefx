@@ -62,11 +62,9 @@ uint32_t GBufferSignature(const GBufferInput& in);
 
 class GBufferFeed {
 public:
-    // `packages` is debug.framefx.gbuffer: comma-separated packages, plus the words `afme` (feed
-    // AFME depth and the reprojection) and `inverse` (hand AFME the inverse matrix).
+    // `packages` is debug.framefx.gbuffer: comma-separated packages, plus the word `inverse`.
     void configure(const std::string& packages, const std::string& package);
     bool on() const { return on_; }
-    bool feedsAfme() const { return on_ && afme_; }
     bool inverse() const { return inverse_; }
 
     // One real frame; `gl` when the game's depth is GL clip depth. Loads the profile from
@@ -79,7 +77,7 @@ public:
     void reset();
 
 private:
-    bool on_ = false, afme_ = false, inverse_ = false;
+    bool on_ = false, inverse_ = false;
     bool profileRead_ = false, profileWritten_ = false, warmed_ = false;
     GBufferState state_;
     GBufferOutput out_;

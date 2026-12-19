@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: IRedDragonICY
+// SPDX-License-Identifier: LicenseRef-IRedDragonICY-NC-1.0
+//
+// Clean-room AFME optical flow post-processing for Adreno hardware VK_NV_optical_flow
+// (R16G16_SFLOAT, 8x8 or 4x4 grid) with anti-ghosting and SM8735 Adreno 825 optimizations.
+//
+// Pass 0 (P(0).x == 0):
+//   - Flow sanitization (NaN/Inf guard + max displacement clamp).
+//   - 3x3 L1 vector median (kills isolated outlier blocks).
+//   - Adaptive hard outlier rejection + edge-aware bilateral spatial smoothing.
+//   - Optional game G-buffer velocity / camera reprojection fusion.
+//   - 5-tap cross photometric confidence + static zero-vector anchor (kFlagVideo).
+// Pass 1 (P(0).x == 1):
+//   - Photometrically-gated 1-block foreground dilation (skipped on static overlays).
+//   - Flow-divergence (divB) + backward-flow / depth / photometric disocclusion output.
+//   - Outputs RGBA16F: (vx, vy, confidence, disocclusion) by default, or
+//     (vx, vy, gameConf, depthOrder) when kFlagPackForSplat is set.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(BINDING(0, 0)) uniform sampler2D rawFlow;
+layout(BINDING(1, 1)) uniform sampler2D bwdFlow;
+layout(BINDING(2, 2)) uniform sampler2D lumaCur;
+layout(BINDING(3, 3)) uniform sampler2D depthCur;
+layout(BINDING(4, 4)) uniform sampler2D gameVel;
+layout(BINDING(5, 5)) uniform sampler2D prevStage;
+layout(BINDING(6, 6)) uniform sampler2D lumaPrev;
+layout(BINDING(7, 0), rgba16f) writeonly uniform highp image2D outFlow;
+
+PARAMS;  // P(0): x pass, y flowScale, z lumaSigma, w depthSigma
+         // P(1): x flags, y spatialSigma, z fbThreshPx, w gameVelKind
+         // P(2): x gameBias, y gameScaleX, z gameScaleY, w gameBlendWeight
+         // P(3): x frameW, y frameH, z gridBlockPx, w outlierThreshPx
+
+const int kPassSmooth = 0;
+
+const int kFlagHasBwdFlow   = 1;
+const int kFlagHasDepth     = 2;
+const int kFlagDepthRev     = 4;
+const int kFlagHasGameVel   = 8;
+const int kFlagVelFlipY     = 16;
+const int kFlagPackForSplat = 32;
+const int kFlagVideo        = 64;
+
+bool hasFlag(int bit) { return (int(P(1).x) & bit) != 0; }
+
+vec2 sanitizeFlow(vec2 v, vec2 frameSize) {
+    if (any(isnan(v)) || any(isinf(v))) return vec2(0.0);
+    float maxDisp = max(0.25 * min(frameSize.x, frameSize.y), 1.0);
+    float m2 = dot(v, v);
+    if (m2 > maxDisp * maxDisp) {
+        return v * (maxDisp * inversesqrt(m2));
+    }
+    return v;
+}
+
+float depthOrderAt(vec2 uv) {
+    if (hasFlag(kFlagVelFlipY)) uv.y = 1.0 - uv.y;
+    ivec2 sz = textureSize(depthCur, 0);
+    ivec2 c = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);
+    float z = texelFetch(depthCur, c, 0).r;
+    return hasFlag(kFlagDepthRev) ? (1.0 - z) : z;  // 0 near, 1 far
+}
+
+vec2 decodeGameVel(vec2 raw) {
+    vec2 v = raw - P(2).x;
+    if (P(1).w > 1.5) {
+        v *= 2.0;
+        v = sign(v) * v * v;
+    }
+    return v * P(2).yz;
+}
+
+vec2 gameVelAt(vec2 uv, vec2 frameSize) {
+    if (hasFlag(kFlagVelFlipY)) uv.y = 1.0 - uv.y;
+    ivec2 sz = textureSize(gameVel, 0);
+    ivec2 c = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);
+    return sanitizeFlow(decodeGameVel(texelFetch(gameVel, c, 0).xy), frameSize);
+}
+
+vec2 rawFlowAt(ivec2 p, ivec2 lim, vec2 frameSize) {
+    return sanitizeFlow(texelFetch(rawFlow, clamp(p, ivec2(0), lim), 0).xy * P(0).y, frameSize);
+}
+
+vec2 bwdFlowSample(vec2 uv, vec2 frameSize) {
+    vec2 sz = vec2(textureSize(bwdFlow, 0));
+    ivec2 lim = ivec2(sz) - 1;
+    vec2 f = uv * sz - 0.5;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 t = f - vec2(i0);
+    vec2 v00 = texelFetch(bwdFlow, clamp(i0 + ivec2(0, 0), ivec2(0), lim), 0).xy;
+    vec2 v10 = texelFetch(bwdFlow, clamp(i0 + ivec2(1, 0), ivec2(0), lim), 0).xy;
+    vec2 v01 = texelFetch(bwdFlow, clamp(i0 + ivec2(0, 1), ivec2(0), lim), 0).xy;
+    vec2 v11 = texelFetch(bwdFlow, clamp(i0 + ivec2(1, 1), ivec2(0), lim), 0).xy;
+    return sanitizeFlow(mix(mix(v00, v10, t.x), mix(v01, v11, t.x), t.y) * P(0).y, frameSize);
+}
+
+float lumaAtUv(sampler2D img, vec2 uv) {
+    return textureLod(img, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).r;
+}
+
+// 3x3 L1-distance vector median (medoid).
+vec2 vectorMedian3x3(vec2 n[9]) {
+    vec2 best = n[4];
+    float least = 3.4e38;
+    for (int i = 0; i < 9; i++) {
+        float c = 0.0;
+        for (int j = 0; j < 9; j++) {
+            vec2 d = abs(n[i] - n[j]);
+            c += d.x + d.y;
+        }
+        if (c < least) {
+            least = c;
+            best = n[i];
+        }
+    }
+    return best;
+}
+
+// Fast 1-tap photometric error using pre-fetched lumaCur center sample (for Pass 1 dilation).
+float photoErrorFast(vec2 uv, float lCurC, vec2 backPx) {
+    vec2 frameSize = max(P(3).xy, vec2(1.0));
+    vec2 safeBack = sanitizeFlow(backPx, frameSize);
+    vec2 uvPrev = uv + safeBack / frameSize;
+    if (any(lessThan(uvPrev, vec2(0.0))) || any(greaterThan(uvPrev, vec2(1.0)))) {
+        return 1.0;
+    }
+    return abs(lCurC - lumaAtUv(lumaPrev, uvPrev));
+}
+
+// 5-tap cross photometric error (center + 4 half-block offsets).
+float photoError(vec2 uv, vec2 backPx) {
+    vec2 frameSize = max(P(3).xy, vec2(1.0));
+    vec2 safeBack = sanitizeFlow(backPx, frameSize);
+    vec2 uvPrev = uv + safeBack / frameSize;
+    if (any(lessThan(uvPrev, vec2(0.0))) || any(greaterThan(uvPrev, vec2(1.0)))) {
+        return 1.0;
+    }
+    vec2 halfBlk = (max(P(3).z, 2.0) * 0.5) / frameSize;
+    vec2 dx = vec2(halfBlk.x, 0.0);
+    vec2 dy = vec2(0.0, halfBlk.y);
+
+    float eC = abs(lumaAtUv(lumaCur, uv) - lumaAtUv(lumaPrev, uvPrev));
+    float eL = abs(lumaAtUv(lumaCur, uv - dx) - lumaAtUv(lumaPrev, uvPrev - dx));
+    float eR = abs(lumaAtUv(lumaCur, uv + dx) - lumaAtUv(lumaPrev, uvPrev + dx));
+    float eU = abs(lumaAtUv(lumaCur, uv - dy) - lumaAtUv(lumaPrev, uvPrev - dy));
+    float eD = abs(lumaAtUv(lumaCur, uv + dy) - lumaAtUv(lumaPrev, uvPrev + dy));
+    return eC * 0.4 + (eL + eR + eU + eD) * 0.15;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outFlow);
+    if (any(greaterThanEqual(p, size))) return;
+
+    ivec2 lim = size - 1;
+    vec2 uv = (vec2(p) + 0.5) / vec2(size);
+    vec2 frameSize = max(P(3).xy, vec2(1.0));
+    bool useDepth = hasFlag(kFlagHasDepth);
+    bool useGame = hasFlag(kFlagHasGameVel) && (P(1).w > 0.5);
+    bool useBwd = hasFlag(kFlagHasBwdFlow);
+
+    if (int(P(0).x) == kPassSmooth) {
+        vec2 nFlow[9];
+        float nLuma[9];
+        float nDepth[9];
+        int idx = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), lim);
+                vec2 quv = (vec2(q) + 0.5) / vec2(size);
+                nFlow[idx] = rawFlowAt(q, lim, frameSize);
+                nLuma[idx] = lumaAtUv(lumaCur, quv);
+                nDepth[idx] = useDepth ? depthOrderAt(quv) : 0.5;
+                idx++;
+            }
+        }
+
+        vec2 vCenter = nFlow[4];
+        vec2 vMed = vectorMedian3x3(nFlow);
+        float medDev = length(vCenter - vMed);
+        float adaptiveOut = clamp(max(P(3).w, length(vMed) * 0.25), 4.0, 24.0);
+        vec2 vSeed = (medDev > adaptiveOut) ? vMed : vCenter;
+
+        float lCenter = nLuma[4];
+        float dCenter = nDepth[4];
+        float invSpatial = 1.0 / max(2.0 * P(1).y * P(1).y, 1e-4);
+        float invLuma = 1.0 / max(2.0 * P(0).z * P(0).z, 1e-5);
+        float invDepth = 1.0 / max(2.0 * P(0).w * P(0).w, 1e-5);
+
+        vec2 sumV = vSeed;
+        float sumW = 1.0;
+        idx = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) {
+                    idx++;
+                    continue;
+                }
+                float dist2 = float(dx * dx + dy * dy);
+                float dl = nLuma[idx] - lCenter;
+                float w = exp(-dist2 * invSpatial - dl * dl * invLuma);
+                if (useDepth) {
+                    float dd = nDepth[idx] - dCenter;
+                    w *= exp(-dd * dd * invDepth);
+                }
+                float nDev = length(nFlow[idx] - vMed);
+                if (nDev > adaptiveOut) w *= 0.1;
+                sumV += w * nFlow[idx];
+                sumW += w;
+                idx++;
+            }
+        }
+        vec2 vRefined = sanitizeFlow(sumV / sumW, frameSize);
+
+        float errOfe = photoError(uv, vRefined);
+        float confOfe = clamp(1.0 - max(0.0, errOfe - 0.015) * 5.0, 0.0, 1.0) *
+                        clamp(1.0 - max(0.0, medDev - adaptiveOut * 0.5) / adaptiveOut, 0.35, 1.0);
+        float gameUsed = 0.0;
+
+        if (useGame) {
+            vec2 vGame = gameVelAt(uv, frameSize);
+            float errGame = photoError(uv, vGame);
+            float confGame = clamp(1.0 - errGame * 8.0, 0.0, 1.0);
+            bool hidden = false;
+            if (useDepth) {
+                vec2 fromUv = uv + vGame / frameSize;
+                if (all(greaterThanEqual(fromUv, vec2(0.0))) &&
+                    all(lessThanEqual(fromUv, vec2(1.0)))) {
+                    hidden = depthOrderAt(fromUv) < dCenter - 0.01;
+                }
+            }
+            float speedGap = length(vGame - vRefined);
+            float blend = 0.0;
+            if (hidden) {
+                blend = P(2).w;
+            } else if (errGame < 0.03 || (errGame * 1.5 < errOfe && speedGap > 2.0)) {
+                blend = P(2).w * clamp(0.5 + 0.5 * confGame, 0.0, 1.0);
+            }
+            vRefined = sanitizeFlow(mix(vRefined, vGame, blend), frameSize);
+            confOfe = mix(confOfe, max(confGame, hidden ? 0.9 : 0.75), blend);
+            gameUsed = blend;
+        }
+
+        // Static zero-vector anchor for video subtitles, logos, and static backgrounds.
+        if (hasFlag(kFlagVideo)) {
+            float errZero = photoError(uv, vec2(0.0));
+            float errCur = useGame ? photoError(uv, vRefined) : errOfe;
+            if (errZero < 0.018 && errCur > 0.04) {
+                vRefined = vec2(0.0);
+                confOfe = max(confOfe, clamp(1.0 - errZero * 15.0, 0.85, 1.0));
+            }
+        }
+
+        imageStore(outFlow, p, vec4(vRefined, confOfe, gameUsed));
+        return;
+    }
+
+    // Pass 1: photometrically-gated 1-block foreground dilation + divergence/occlusion output.
+    vec4 center = texelFetch(prevStage, p, 0);
+    vec2 bestV = sanitizeFlow(center.xy, frameSize);
+    float bestConf = center.z;
+    float bestGame = center.w;
+    float bestDepth = useDepth ? depthOrderAt(uv) : 0.5;
+    float bestMag2 = dot(bestV, bestV);
+    float lCurC = lumaAtUv(lumaCur, uv);
+    float bestPe = photoError(uv, bestV);
+    float zeroPe = photoErrorFast(uv, lCurC, vec2(0.0));
+    bool skipDilation = zeroPe < 0.018;
+    bool dilated = false;
+
+    vec2 vL = sanitizeFlow(texelFetch(prevStage, clamp(p + ivec2(-1, 0), ivec2(0), lim), 0).xy, frameSize);
+    vec2 vR = sanitizeFlow(texelFetch(prevStage, clamp(p + ivec2( 1, 0), ivec2(0), lim), 0).xy, frameSize);
+    vec2 vU = sanitizeFlow(texelFetch(prevStage, clamp(p + ivec2( 0,-1), ivec2(0), lim), 0).xy, frameSize);
+    vec2 vD = sanitizeFlow(texelFetch(prevStage, clamp(p + ivec2( 0, 1), ivec2(0), lim), 0).xy, frameSize);
+
+    if (!skipDilation) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), lim);
+                vec4 s = texelFetch(prevStage, q, 0);
+                vec2 candV = sanitizeFlow(s.xy, frameSize);
+                if (useDepth) {
+                    vec2 quv = (vec2(q) + 0.5) / vec2(size);
+                    float dq = depthOrderAt(quv);
+                    if (dq < bestDepth - 0.005) {
+                        float candPe = photoErrorFast(uv, lCurC, candV);
+                        if (candPe < 0.07 && candPe <= bestPe * 1.15) {
+                            bestDepth = dq;
+                            bestV = candV;
+                            bestPe = candPe;
+                            bestConf = s.z;
+                            bestGame = s.w;
+                            dilated = true;
+                        }
+                    }
+                } else {
+                    float m2 = dot(candV, candV);
+                    if (s.z > 0.5 && m2 > bestMag2 * 2.25 && m2 > 16.0) {
+                        float candPe = photoErrorFast(uv, lCurC, candV);
+                        if (candPe < 0.07 && candPe <= bestPe * 1.15) {
+                            bestMag2 = m2;
+                            bestV = candV;
+                            bestPe = candPe;
+                            bestConf = s.z * 0.9;
+                            bestGame = s.w;
+                            dilated = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Flow divergence across cardinal neighbors highlights moving-object disocclusion edges.
+    float divB = abs((vR.x - vL.x) + (vD.y - vU.y)) * 0.5;
+    float divDisocc = clamp((divB - 2.5) / 8.0, 0.0, 1.0);
+    float peDisocc = clamp((bestPe - 0.06) * 4.5, 0.0, 1.0);
+
+    float disocc = 0.0;
+    if (useBwd) {
+        vec2 prevUv = uv + bestV / frameSize;
+        if (any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0)))) {
+            disocc = 1.0;
+            bestConf *= 0.25;
+        } else {
+            vec2 vBwd = bwdFlowSample(prevUv, frameSize);
+            float fbErr = length(bestV + vBwd);
+            float thresh = max(P(1).z, 1.0);
+            float fbDisocc = clamp((fbErr - thresh * 0.5) / thresh, 0.0, 1.0);
+            disocc = max(fbDisocc, max(peDisocc, divDisocc));
+            bestConf *= (1.0 - 0.65 * disocc);
+        }
+    } else if (useDepth) {
+        vec2 prevUv = uv + bestV / frameSize;
+        float depthDisocc = 0.0;
+        if (any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0)))) {
+            depthDisocc = 1.0;
+        } else if (depthOrderAt(prevUv) < bestDepth - 0.01) {
+            depthDisocc = 1.0;
+        }
+        disocc = max(depthDisocc, divDisocc);
+    } else {
+        disocc = max(peDisocc, divDisocc);
+    }
+
+    if (dilated) bestConf = max(bestConf, 0.15);
+
+    if (hasFlag(kFlagPackForSplat)) {
+        imageStore(outFlow, p, vec4(bestV, bestGame, bestDepth));
+    } else {
+        imageStore(outFlow, p, vec4(bestV, clamp(bestConf, 0.0, 1.0), clamp(disocc, 0.0, 1.0)));
+    }
+}

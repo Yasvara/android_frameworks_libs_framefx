@@ -51,6 +51,35 @@ void SleepUntil(int64_t when);
 // CLOCK_MONOTONIC now, ns.
 int64_t Now();
 
+// 4-state hysteresis governor for Mode::kDynamic: switches cleanly between Interpolate and
+// Extrapolate with 1-frame real-only bridges so content time never jumps backwards or doubles.
+class DynamicModeGovernor {
+public:
+    enum class State : uint8_t {
+        kInterp = 0,
+        kDrainingToExtrap = 1,  // 1 real-only bridge frame to drain held interp latency
+        kExtrap = 2,
+        kPrimingToInterp = 3,   // 1 real-only bridge frame to prime interp pair
+    };
+
+    struct Output {
+        Mode activeMode = Mode::kInterpolate;
+        bool allowGenerate = true;
+    };
+
+    void reset(Mode initial = Mode::kInterpolate);
+    void notifyCut() { pendingCut_ = true; }
+    Output step(int64_t intervalNs, float smoothedMs);
+    State state() const { return state_; }
+
+private:
+    State state_ = State::kInterp;
+    bool pendingCut_ = false;
+    int spikeStreak_ = 0;
+    int lowFpsStreak_ = 0;
+    int stableStreak_ = 0;
+};
+
 // Lifecycle of one presentation target (an EGL window surface or a swapchain), apart from the
 // graphics API: when to run, when size-dependent resources are stale, when history is usable,
 // and whether to generate.
@@ -69,6 +98,7 @@ public:
         bool resize = false;        // (re)create size-dependent resources first
         bool releaseLuwes = false;  // Luwes went off: free what only it needs
         bool generate = false;      // generate frames around it
+        Mode activeMode = Mode::kExtrapolate;  // resolved mode (never kDynamic)
         luwes::Pacer::Plan plan;
     };
 
@@ -76,6 +106,9 @@ public:
 
     // The real frame was captured and analysed: the next one may generate from it.
     void captured() { history_ = true; }
+
+    // A scene cut was detected on the last analysed frame; dynamic mode drops to extrapolate.
+    void notifyCut() { governor_.notifyCut(); }
 
     // A swapchain replaced its predecessor: keep the engagement and the pacing estimates, start
     // over on everything that depends on the images.
@@ -87,9 +120,12 @@ public:
 private:
     EngagementGate gate_;
     luwes::Pacer pacer_;
+    DynamicModeGovernor governor_;
     int width_ = 0;
     int height_ = 0;
     uint32_t transform_ = 0;
+    int64_t lastFrameNow_ = 0;
+    Mode lastConfiguredMode_ = Mode::kExtrapolate;
     bool luwesOn_ = false;
     bool history_ = false;
 };

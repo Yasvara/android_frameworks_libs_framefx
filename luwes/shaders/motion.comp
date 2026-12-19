@@ -45,6 +45,7 @@ const int kPropagate = 2;   // from the parent and this level's own estimate
 const int kRefine = 3;      // +-1 around this level's estimate
 const int kMedian = 4;      // 3x3 vector median, errors recomputed
 const int kGlobal = 5;      // dominant vector of the coarsest field, one workgroup
+const int kSubpixel = 6;    // parabolic 3-point fit + 1-iter Lucas-Kanade at kFinest
 
 const int kMaxRadius = 16;
 const float kNone = 3.4e38;
@@ -202,6 +203,23 @@ float blockError(vec4 quads[4], ivec2 origin, vec2 v) {
     return sumStrips(stripError(quads, origin, v)) * (1.0 / 64.0);
 }
 
+// Manual bilinear fetch using texelFetch so sub-pixel sampling works with NEAREST samplers.
+float sampleLumaBilinear(sampler2D img, vec2 pos) {
+    ivec2 lim = textureSize(img, 0) - 1;
+    vec2 p = pos - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    ivec2 c00 = clamp(i0, ivec2(0), lim);
+    ivec2 c10 = clamp(i0 + ivec2(1, 0), ivec2(0), lim);
+    ivec2 c01 = clamp(i0 + ivec2(0, 1), ivec2(0), lim);
+    ivec2 c11 = clamp(i0 + ivec2(1, 1), ivec2(0), lim);
+    float v00 = texelFetch(img, c00, 0).r;
+    float v10 = texelFetch(img, c10, 0).r;
+    float v01 = texelFetch(img, c01, 0).r;
+    float v11 = texelFetch(img, c11, 0).r;
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
 struct Best {
     vec2 v;
     float error;
@@ -274,22 +292,26 @@ void dominant() {
         if (v == ivec2(0) || any(greaterThan(abs(v), ivec2(radius)))) continue;
         int bin = (v.y + kMaxRadius) * kHistSide + (v.x + kMaxRadius);
         atomicAdd(sHist[bin], 1u);
-        atomicMax(sFirstIdx[bin], uint(i));
+        // Full 32-bit index: safe for n > 65535 (no 16-bit truncation).
+        if (i < n) atomicMax(sFirstIdx[bin], uint(i));
     }
     barrier();
-    uint best = 0u;
+    uint maxVotes = 0u;
+    uint bestIdx = 0u;
     for (uint b = l; b < uint(kHistBins); b += 64u) {
         uint votes = sHist[b];
-        if (votes > 0u) {
-            best = max(best, (votes << 16) | sFirstIdx[b]);
+        if (votes > maxVotes || (votes == maxVotes && votes > 0u && sFirstIdx[b] > bestIdx)) {
+            maxVotes = votes;
+            bestIdx = sFirstIdx[b];
         }
     }
-    best = maxOf(best);
+    uint globalMaxVotes = maxOf(maxVotes);
+    uint winnerIdx = maxOf(maxVotes == globalMaxVotes && globalMaxVotes > 0u ? bestIdx : 0u);
     if (lane() != 0u) return;
     // A scene without a dominant motion has none; one vote in ten blocks makes one.
     vec2 v = vec2(0.0);
-    if ((best >> 16) * 10u >= uint(n)) {
-        int i = int(best & 0xffffu);
+    if (globalMaxVotes * 10u >= uint(n) && winnerIdx < uint(n)) {
+        int i = int(winnerIdx);
         v = round(texelFetch(field, ivec2(i % size.x, i / size.x), 0).xy);
     }
     imageStore(result, ivec2(0), vec4(v, 0.0, 0.0));
@@ -338,6 +360,64 @@ void main() {
         return;
     }
 
+    if (pass == kSubpixel) {
+        vec2 v0 = fieldAt(b);
+        float e0 = blockError(quads, origin, v0);
+        // 3-point parabolic fit along X and Y around v0 (clamped to +-0.5 px per axis).
+        float exm = blockError(quads, origin, v0 + vec2(-1.0, 0.0));
+        float exp = blockError(quads, origin, v0 + vec2(1.0, 0.0));
+        float eym = blockError(quads, origin, v0 + vec2(0.0, -1.0));
+        float eyp = blockError(quads, origin, v0 + vec2(0.0, 1.0));
+        float dxDen = exm - 2.0 * e0 + exp;
+        float dyDen = eym - 2.0 * e0 + eyp;
+        vec2 sub = vec2(
+                dxDen > 1e-5 ? clamp(0.5 * (exm - exp) / dxDen, -0.5, 0.5) : 0.0,
+                dyDen > 1e-5 ? clamp(0.5 * (eym - eyp) / dyDen, -0.5, 0.5) : 0.0);
+        vec2 v = v0 + sub;
+
+        // 1-iteration Lucas-Kanade refinement at lane 0 over the 8x8 block using exact
+        // bilinear sampling (safe with NEAREST samplers) and Tikhonov regularization.
+        if (lane() == 0u) {
+            ivec2 curLim = textureSize(cur, 0) - 1;
+            float a00 = 0.0, a01 = 0.0, a11 = 0.0;
+            float b0 = 0.0, b1 = 0.0;
+            float errLk = 0.0;
+            for (int y = 0; y < 8; y++) {
+                for (int x = 0; x < 8; x++) {
+                    ivec2 q = origin + ivec2(x, y);
+                    float ic = texelFetch(cur, clamp(q, ivec2(0), curLim), 0).r;
+                    vec2 pw = vec2(q) + 0.5 + v;
+                    float ip = sampleLumaBilinear(prev, pw);
+                    float gx = 0.5 * (sampleLumaBilinear(prev, pw + vec2(1.0, 0.0)) -
+                                      sampleLumaBilinear(prev, pw - vec2(1.0, 0.0)));
+                    float gy = 0.5 * (sampleLumaBilinear(prev, pw + vec2(0.0, 1.0)) -
+                                      sampleLumaBilinear(prev, pw - vec2(0.0, 1.0)));
+                    float it = ic - ip;
+                    a00 += gx * gx;
+                    a01 += gx * gy;
+                    a11 += gy * gy;
+                    b0 += gx * it;
+                    b1 += gy * it;
+                    errLk += abs(it);
+                }
+            }
+            const float reg = 1e-3;
+            float r00 = a00 + reg;
+            float r11 = a11 + reg;
+            float det = r00 * r11 - a01 * a01;
+            vec2 vOut = v;
+            float eOut = errLk * (1.0 / 64.0);
+            if (det > 1e-6) {
+                vec2 dv = vec2(r11 * b0 - a01 * b1, r00 * b1 - a01 * b0) / det;
+                if (dot(dv, dv) <= 1.0) {
+                    vOut = v + dv;
+                }
+            }
+            imageStore(result, b, vec4(vOut, eOut, 0.0));
+        }
+        return;
+    }
+
     int k = slot();
     if (pass == kRefine) {
         vec2 v = fieldAt(b) + vec2(neighbour(min(k, 8)));
@@ -360,9 +440,8 @@ void main() {
             } else {
                 v = fieldAt(b + around(min(i, 18) - 11));
             }
-            // The game's vector keeps its sub-pixel part: it is the motion, not a guess to refine.
-            consider(best, quads, origin, i == count - 1 ? v : round(v), i, count, predicted,
-                     lambda);
+            // Preserve sub-pixel precision for all candidates (not only the game's vector).
+            consider(best, quads, origin, v, i, count, predicted, lambda);
         }
     }
     if (lane() == 0u) imageStore(result, b, vec4(best.v, best.error, 0.0));

@@ -34,63 +34,194 @@ fn unorm8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+#[inline]
 pub fn to_half(v: f32) -> u16 {
-    let f = v.to_bits();
-    let sign = (f >> 16) & 0x8000;
-    let exponent = ((f >> 23) & 0xff) as i32 - 127 + 15;
-    let mut mantissa = f & 0x7fffff;
-    if (f >> 23) & 0xff == 0xff {
-        return (sign | 0x7c00 | if mantissa != 0 { 0x200 } else { 0 }) as u16;
-    }
-    if exponent >= 31 {
-        return (sign | 0x7bff) as u16; // largest finite
-    }
-    if exponent <= 0 {
-        if exponent < -10 {
-            return sign as u16;
+    #[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+    {
+        if v.is_finite() {
+            let out: u32;
+            // SAFETY: `fp16` (FPHP) is enabled at compile time on AArch64; `v` is finite so
+            // `fmaxnm`/`fminnm` clamps strictly to [-65504, 65504] before hardware `fcvt`.
+            unsafe {
+                core::arch::asm!(
+                    "fmaxnm {s:s}, {s:s}, {lo:s}",
+                    "fminnm {s:s}, {s:s}, {hi:s}",
+                    "fcvt {h:h}, {s:s}",
+                    "fmov {out:w}, {h:s}",
+                    s = inout(vreg) v => _,
+                    lo = in(vreg) -65504.0f32,
+                    hi = in(vreg) 65504.0f32,
+                    h = lateout(vreg) _,
+                    out = lateout(reg) out,
+                    options(pure, nomem, nostack),
+                );
+            }
+            return out as u16;
         }
-        mantissa |= 0x800000;
-        let shift = (14 - exponent) as u32;
-        let mut half = mantissa >> shift;
-        let rest = mantissa & ((1 << shift) - 1);
-        let halfway = 1 << (shift - 1);
-        if rest > halfway || (rest == halfway && half & 1 != 0) {
-            half += 1;
+        let bits = v.to_bits();
+        let sign = (bits >> 16) & 0x8000;
+        let mant = bits & 0x7fffff;
+        return (sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 }) as u16;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "fp16")))]
+    {
+        let f = v.to_bits();
+        let sign = (f >> 16) & 0x8000;
+        let exponent = ((f >> 23) & 0xff) as i32 - 127 + 15;
+        let mut mantissa = f & 0x7fffff;
+        if (f >> 23) & 0xff == 0xff {
+            return (sign | 0x7c00 | if mantissa != 0 { 0x200 } else { 0 }) as u16;
         }
-        return (sign | half) as u16;
+        if exponent >= 31 {
+            return (sign | 0x7bff) as u16; // largest finite
+        }
+        if exponent <= 0 {
+            if exponent < -10 {
+                return sign as u16;
+            }
+            mantissa |= 0x800000;
+            let shift = (14 - exponent) as u32;
+            let mut half = mantissa >> shift;
+            let rest = mantissa & ((1 << shift) - 1);
+            let halfway = 1 << (shift - 1);
+            if rest > halfway || (rest == halfway && half & 1 != 0) {
+                half += 1;
+            }
+            return (sign | half) as u16;
+        }
+        let mut half = (exponent as u32) << 10 | mantissa >> 13;
+        let rest = mantissa & 0x1fff;
+        if rest > 0x1000 || (rest == 0x1000 && half & 1 != 0) {
+            half += 1; // nearest even
+        }
+        (sign | half.min(0x7bff)) as u16
     }
-    let mut half = (exponent as u32) << 10 | mantissa >> 13;
-    let rest = mantissa & 0x1fff;
-    if rest > 0x1000 || (rest == 0x1000 && half & 1 != 0) {
-        half += 1; // nearest even
-    }
-    (sign | half.min(0x7bff)) as u16
 }
 
+#[inline]
 pub fn from_half(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exponent = ((h >> 10) & 0x1f) as u32;
-    let mut mantissa = (h & 0x3ff) as u32;
-    let f = if exponent == 0 {
-        if mantissa == 0 {
-            sign
+    #[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+    {
+        let out: f32;
+        let bits = h as u32;
+        // SAFETY: `fp16` (FPHP) is enabled at compile time on AArch64.
+        unsafe {
+            core::arch::asm!(
+                "fmov {tmp:s}, {bits:w}",
+                "fcvt {out:s}, {tmp:h}",
+                bits = in(reg) bits,
+                tmp = lateout(vreg) _,
+                out = lateout(vreg) out,
+                options(pure, nomem, nostack),
+            );
+        }
+        return out;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "fp16")))]
+    {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let exponent = ((h >> 10) & 0x1f) as u32;
+        let mut mantissa = (h & 0x3ff) as u32;
+        let f = if exponent == 0 {
+            if mantissa == 0 {
+                sign
+            } else {
+                let mut e = -1i32;
+                loop {
+                    e += 1;
+                    mantissa <<= 1;
+                    if mantissa & 0x400 != 0 {
+                        break;
+                    }
+                }
+                sign | ((127 - 15 - e) as u32) << 23 | (mantissa & 0x3ff) << 13
+            }
+        } else if exponent == 31 {
+            sign | 0x7f800000 | mantissa << 13
         } else {
-            let mut e = -1i32;
-            loop {
-                e += 1;
-                mantissa <<= 1;
-                if mantissa & 0x400 != 0 {
-                    break;
+            sign | (exponent + 127 - 15) << 23 | mantissa << 13
+        };
+        f32::from_bits(f)
+    }
+}
+
+/// Batch-converts `f32` values into IEEE 754 binary16 (`u16`), saturating finite values
+/// to `[-65504.0, 65504.0]` while preserving NaN and ±Inf bit patterns identically to `to_half`.
+pub fn to_half_slice(src: &[f32], dst: &mut [u16]) {
+    let n = src.len().min(dst.len());
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+    unsafe {
+        use core::arch::aarch64::{
+            vandq_u32, vceqq_u32, vdupq_n_f32, vdupq_n_u32, vld1q_f32, vmaxnmq_f32, vmaxvq_u32,
+            vminnmq_f32, vorrq_u32, vreinterpretq_u32_f32,
+        };
+        let v_lo = vdupq_n_f32(-65504.0);
+        let v_hi = vdupq_n_f32(65504.0);
+        let exp_mask = vdupq_n_u32(0x7f80_0000);
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+        while i + 8 <= n {
+            let v0 = vld1q_f32(s_ptr.add(i));
+            let v1 = vld1q_f32(s_ptr.add(i + 4));
+            let nf0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask);
+            let nf1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask);
+            if vmaxvq_u32(vorrq_u32(nf0, nf1)) == 0 {
+                let c0 = vminnmq_f32(vmaxnmq_f32(v0, v_lo), v_hi);
+                let c1 = vminnmq_f32(vmaxnmq_f32(v1, v_lo), v_hi);
+                core::arch::asm!(
+                    "fcvtn  {h:v}.4h, {a:v}.4s",
+                    "fcvtn2 {h:v}.8h, {b:v}.4s",
+                    "str    {h:q}, [{dst}]",
+                    a = in(vreg) c0,
+                    b = in(vreg) c1,
+                    h = lateout(vreg) _,
+                    dst = in(reg) d_ptr.add(i),
+                    options(nostack),
+                );
+            } else {
+                for k in 0..8 {
+                    *d_ptr.add(i + k) = to_half(*s_ptr.add(i + k));
                 }
             }
-            sign | ((127 - 15 - e) as u32) << 23 | (mantissa & 0x3ff) << 13
+            i += 8;
         }
-    } else if exponent == 31 {
-        sign | 0x7f800000 | mantissa << 13
-    } else {
-        sign | (exponent + 127 - 15) << 23 | mantissa << 13
-    };
-    f32::from_bits(f)
+    }
+    while i < n {
+        dst[i] = to_half(src[i]);
+        i += 1;
+    }
+}
+
+/// Batch-converts IEEE 754 binary16 (`u16`) values into `f32`, bit-identical to `from_half`.
+#[allow(dead_code)]
+pub fn from_half_slice(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+    unsafe {
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+        while i + 8 <= n {
+            core::arch::asm!(
+                "ldr    {h:q}, [{src}]",
+                "fcvtl  {a:v}.4s, {h:v}.4h",
+                "fcvtl2 {b:v}.4s, {h:v}.8h",
+                "stp    {a:q}, {b:q}, [{dst}]",
+                src = in(reg) s_ptr.add(i),
+                dst = in(reg) d_ptr.add(i),
+                h = lateout(vreg) _,
+                a = lateout(vreg) _,
+                b = lateout(vreg) _,
+                options(nostack),
+            );
+            i += 8;
+        }
+    }
+    while i < n {
+        dst[i] = from_half(src[i]);
+        i += 1;
+    }
 }
 
 /// The exact result of the steps for one colour, as the LUT approximates it.
@@ -114,7 +245,9 @@ pub fn bake(steps: &[Step], p: u8, out: &mut [u16]) -> bool {
     for (i, g) in grid.iter_mut().enumerate() {
         *g = (i as f32 / (LUT_SIZE - 1) as f32).powf(1.0 / LUT_SHAPER);
     }
-    let one = to_half(1.0);
+    // 528-byte L1-resident row buffer so `to_half_slice` packs 8 channels per iteration via
+    // AArch64 `fcvtn` + `fcvtn2` without per-texel FP->GPR `fmov` stalls.
+    let mut row = [1.0f32; LUT_SIZE * 4];
     let mut t = 0;
     for b in 0..LUT_SIZE {
         for g in 0..LUT_SIZE {
@@ -123,19 +256,40 @@ pub fn bake(steps: &[Step], p: u8, out: &mut [u16]) -> bool {
                 if linear {
                     y = Rgb { r: decode(y.r), g: decode(y.g), b: decode(y.b) };
                 }
-                out[t] = to_half(y.r);
-                out[t + 1] = to_half(y.g);
-                out[t + 2] = to_half(y.b);
-                out[t + 3] = one;
-                t += 4;
+                let k = r * 4;
+                row[k] = y.r;
+                row[k + 1] = y.g;
+                row[k + 2] = y.b;
             }
+            to_half_slice(&row, &mut out[t..t + LUT_SIZE * 4]);
+            t += LUT_SIZE * 4;
         }
     }
     linear
 }
 
+#[inline]
 fn texel(texels: &[u16], r: usize, g: usize, b: usize) -> Rgb {
-    let t = &texels[((b * LUT_SIZE + g) * LUT_SIZE + r) * 4..];
+    let idx = ((b * LUT_SIZE + g) * LUT_SIZE + r) * 4;
+    #[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+    if idx + 4 <= texels.len() {
+        let mut rgba = [0.0f32; 4];
+        // SAFETY: `idx + 4 <= texels.len()` verified above; `fcvtl` widens 4x FP16 -> 4x FP32.
+        unsafe {
+            core::arch::asm!(
+                "ldr   {h:d}, [{src}]",
+                "fcvtl {f:v}.4s, {h:v}.4h",
+                "str   {f:q}, [{dst}]",
+                src = in(reg) texels.as_ptr().add(idx),
+                dst = in(reg) rgba.as_mut_ptr(),
+                h = lateout(vreg) _,
+                f = lateout(vreg) _,
+                options(nostack),
+            );
+        }
+        return Rgb { r: rgba[0], g: rgba[1], b: rgba[2] };
+    }
+    let t = &texels[idx..];
     Rgb { r: from_half(t[0]), g: from_half(t[1]), b: from_half(t[2]) }
 }
 
@@ -195,6 +349,27 @@ mod tests {
         }
         assert_eq!(to_half(1.0), 0x3c00);
         assert_eq!(to_half(1e9), 0x7bff);
+    }
+
+    #[test]
+    fn slice_half_parity() {
+        let mut src = vec![
+            0.0f32, -0.0, 1.0, -1.0, 0.5, 65504.0, -65504.0, 1e9, -1e9, 1e-5, 1.234,
+            f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.25, 0.75, 0.125,
+        ];
+        for i in 0..37 {
+            src.push((i as f32) * 0.17 - 3.0);
+        }
+        let mut h = vec![0u16; src.len()];
+        to_half_slice(&src, &mut h);
+        for (i, &v) in src.iter().enumerate() {
+            assert_eq!(h[i], to_half(v), "to_half_slice mismatch at {i} ({v})");
+        }
+        let mut back = vec![0.0f32; h.len()];
+        from_half_slice(&h, &mut back);
+        for (i, &hv) in h.iter().enumerate() {
+            assert_eq!(back[i].to_bits(), from_half(hv).to_bits(), "from_half_slice mismatch at {i}");
+        }
     }
 
     #[test]

@@ -5,44 +5,61 @@
 
 #include "video/timeline.h"
 
-#include <algorithm>
+#include "video/ffi.h"
 
 namespace framefx::video {
 
 void Timeline::reset() {
     hasLast_ = false;
+    last_ = 0;
     delay_ = 0;
 }
 
 int Timeline::plan(int64_t t, int64_t now, int64_t periodNs, int64_t readyNs, float smoothness,
                    Present out[kMaxPresents]) {
-    const int64_t gap = t - last_;
-    const bool continuous = hasLast_ && gap > 0 && gap <= kMaxGapNs;
-    last_ = t;
-    hasLast_ = true;
-    int count = 0;
-    if (periodNs <= 0) delay_ = 0;
-    // A frame the display period already covers has nothing to generate between.
-    if (continuous && periodNs > 0 && gap > periodNs * 5 / 4) {
-        // The first generated frame is due a period after the frame before.
-        const int64_t need = std::clamp(gap - periodNs + readyNs - (t - now), int64_t{0}, kMaxDelayNs);
-        delay_ = need > delay_ ? need : std::max(need, delay_ - kDelayFallNs);
-        const int64_t base = t - gap;
-        for (int k = 1; count < kMaxPresents - 1; k++) {
-            const int64_t at = base + k * periodNs;
-            if (at >= t - periodNs / 3) break;
-            const int64_t when = at + delay_;
-            if (when - readyNs < now) continue;
-            out[count].when = when;
-            out[count].phase = static_cast<float>(k * periodNs) / static_cast<float>(gap) * smoothness;
-            out[count].real = false;
-            count++;
-        }
+    ffi::FfiTimeline tl{last_, delay_, hasLast_, {0, 0, 0, 0, 0, 0, 0}};
+    ffi::FfiPresent raw[kMaxPresents] = {};
+    const int n = ffi::framefx_video_timeline_plan(&tl, t, now, periodNs, readyNs, smoothness, raw,
+                                                   kMaxPresents);
+    last_ = tl.last;
+    delay_ = tl.delay;
+    hasLast_ = tl.has_last;
+    for (int i = 0; i < n && i < kMaxPresents; i++) {
+        out[i] = {raw[i].when, raw[i].phase, raw[i].real};
     }
-    out[count].when = t + delay_;
-    out[count].phase = 1.0f;
-    out[count].real = true;
-    return count + 1;
+    return n;
+}
+
+void ClockSync::reset() { mediaOffset_ = 0; }
+
+bool ClockSync::isBehind(int64_t timestamp, bool isAuto, int64_t nowNs) const {
+    const ffi::FfiClockSync cs{mediaOffset_};
+    return ffi::framefx_video_clock_is_behind(&cs, timestamp, isAuto, nowNs);
+}
+
+int64_t ClockSync::normalize(int64_t timestamp, bool isAuto, int64_t nowNs) {
+    ffi::FfiClockSync cs{mediaOffset_};
+    const int64_t out = ffi::framefx_video_clock_normalize(&cs, timestamp, isAuto, nowNs);
+    mediaOffset_ = cs.media_offset;
+    return out;
+}
+
+void ResizeDebouncer::reset() {
+    pendingW_ = 0;
+    pendingH_ = 0;
+    pendingFrames_ = 0;
+}
+
+void ResizeDebouncer::update(bool inputChanged, uint32_t currentW, uint32_t currentH,
+                             uint32_t* candW, uint32_t* candH, uint32_t stableFrames) {
+    ffi::FfiResizeState st{pendingW_, pendingH_, pendingFrames_};
+    const ffi::FfiExtent e = ffi::framefx_video_resize_debounce(
+            &st, inputChanged, currentW, currentH, *candW, *candH, stableFrames);
+    pendingW_ = st.pending_w;
+    pendingH_ = st.pending_h;
+    pendingFrames_ = st.pending_frames;
+    *candW = e.width;
+    *candH = e.height;
 }
 
 }  // namespace framefx::video

@@ -60,7 +60,7 @@ TEST(GBuffer, ACameraRelativeViewProjectionIsOnlyPartlyTrusted) {
     GBufferOutput out;
     for (int i = 0; i < 40; i++) out = GBufferUpdate(&state, in, false);
     EXPECT_TRUE(out.reprojectValid);
-    EXPECT_LT(out.camera, 0.8f);  // never fed to AFME
+    EXPECT_LT(out.camera, 0.8f);
 }
 
 TEST(GBuffer, SignatureFollowsShapesNotHandles) {
@@ -87,10 +87,10 @@ TEST(GBuffer, ProfileRoundTripsAndWarms) {
 
 TEST(GBuffer, FeedFollowsThePropertyWords) {
     GBufferFeed f;
-    f.configure("com.miHoYo.GenshinImpact,afme", "com.miHoYo.GenshinImpact");
-    EXPECT_TRUE(f.on() && f.feedsAfme() && !f.inverse());
+    f.configure("com.miHoYo.GenshinImpact", "com.miHoYo.GenshinImpact");
+    EXPECT_TRUE(f.on() && !f.inverse());
     f.configure("com.mobile.legends,inverse", "com.mobile.legends:UnityKillsMe");
-    EXPECT_TRUE(f.on() && !f.feedsAfme() && f.inverse());
+    EXPECT_TRUE(f.on() && f.inverse());
     f.configure("", "com.mobile.legends");
     EXPECT_FALSE(f.on());
 }

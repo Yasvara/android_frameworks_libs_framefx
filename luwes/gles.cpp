@@ -603,9 +603,17 @@ int32_t present(const framefx_gl_frame* frame, const std::shared_ptr<const kelir
     luwes::Pacer& pacer = s.target.pacer();
     if (c->declined == LuwesReason::kNone) {
         if (!s.running) {
-            ALOGI("%s: luwes running on GLES %dx%d, %dx %s", engine.package().c_str(), width,
-                  height, luwes.multiplier,
-                  luwes.mode == Mode::kInterpolate ? "interpolate" : "extrapolate");
+            const char* mname = luwes.mode == Mode::kInterpolate ? "interpolate"
+                    : luwes.mode == Mode::kDynamic               ? "dynamic"
+                                                                 : "extrapolate";
+            if (luwes.pacing == PacingMode::kTargetFps) {
+                ALOGI("%s: luwes running on GLES %dx%d, target %d fps%s %s",
+                      engine.package().c_str(), width, height, luwes.targetFps,
+                      luwes.capReal ? " (capped)" : "", mname);
+            } else {
+                ALOGI("%s: luwes running on GLES %dx%d, %dx %s", engine.package().c_str(), width,
+                      height, luwes.multiplier, mname);
+            }
             setRunning(s, true);
         }
         s.timing.take(frame->window);
@@ -619,18 +627,18 @@ int32_t present(const framefx_gl_frame* frame, const std::shared_ptr<const kelir
 
         Present order[kMaxPresents];
         const int count =
-                pacer.schedule(Now(), d.plan, luwes.mode, d.generate, s.refreshNs, order);
+                pacer.schedule(Now(), d.plan, d.activeMode, d.generate, s.refreshNs, order);
         Finish* finish =
                 kelir::Schedule(kelir.get(), true, false).stageB ? finishFor(*c, kelir) : nullptr;
         // The real frame's own phase: where the output pass reproduces it exactly.
-        const float realPhase = luwes.mode == Mode::kInterpolate ? 1.0f : 0.0f;
+        const float realPhase = d.activeMode == Mode::kInterpolate ? 1.0f : 0.0f;
         for (int i = 0; i < count; i++) {
             const Present& p = order[i];
             if (p.generated) {
-                draw(*c, s, luwes.mode, p.phase, finish, kelir);
+                draw(*c, s, d.activeMode, p.phase, finish, kelir);
                 generated++;
             } else if (finish != nullptr) {
-                draw(*c, s, luwes.mode, realPhase, finish, kelir);
+                draw(*c, s, d.activeMode, realPhase, finish, kelir);
             } else if (i > 0) {
                 // Earlier presents took the default framebuffer.
                 copyReal(s);
@@ -656,8 +664,7 @@ int32_t present(const framefx_gl_frame* frame, const std::shared_ptr<const kelir
     if (wake > 0) SleepUntil(wake);
     pacer.resumed(Now());
     if (s.meter.frame(now, presents)) {
-        report(s, *c, luwes, LuwesState::kRunning, d.generate ? d.plan.multiplier - 1 : 0,
-               d.plan.paced);
+        report(s, *c, luwes, LuwesState::kRunning, generated, d.plan.paced);
     }
     return result;
 }

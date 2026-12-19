@@ -34,9 +34,9 @@
 #include "kelir/shaders.h"
 #include "kelir/vulkan.h"
 #include "lapis/recorder.h"
-#include "luwes/afme.h"
 #include "luwes/capture.h"
 #include "luwes/gbuffer.h"
+#include "luwes/of_ffi.h"
 #include "luwes/pacer.h"
 #include "luwes/orientation.h"
 #include "luwes/resize.h"
@@ -53,7 +53,6 @@ namespace framefx::luwes::vulkan {
 namespace {
 
 constexpr int kFrames = 3;          // real frames in flight per swapchain
-constexpr int kAfmeSlots = 3;       // AFME's ring of per-estimate objects
 constexpr int kLevels = 4;          // luma pyramid, 1/2 to 1/16 of the frame
 constexpr uint32_t kAlign = 128;    // frame size aligned so the coarsest level holds whole blocks
 constexpr int kSearchRadius = 12;   // coarsest level, its pixels: +-192 frame pixels
@@ -63,18 +62,17 @@ constexpr float kFieldScale = 2 << kFinest;  // finest motion level to frame pix
 // output.frag's mode for the game's 3D, or a frame generated from it, under the HUD layer
 // hud.frag found: a difference from the game's stretch of its scene under kHudFloor is none
 // (resampling noise), over kHudOpaque covers the scene.
+constexpr int kCopyCurrent = 2;
 constexpr int kComposeLayer = 3;
 constexpr VkFormat kHudFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr VkFormat kMaskFormat = VK_FORMAT_R8_UNORM;
-// AFME renders its frame through RGBA8 passes: a 10-bit output would hold its bytes misread.
-constexpr VkFormat kAfmeFormat = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr float kHudFloor = 4.0f / 255.0f;
-constexpr float kHudOpaque = 0.35f;
+constexpr float kHudFloor = 3.0f / 255.0f;
+constexpr float kHudOpaque = 0.12f;
 // hud.frag's per-pixel HUD coverage from the frames before: what it keeps of them per frame, and
 // how much squared scene change (luma) it takes to trust that over the difference's size.
 constexpr VkFormat kMatteFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-constexpr float kMatteDecay = 0.85f;
-constexpr float kMatteTrust = 0.002f;
+constexpr float kMatteDecay = 0.88f;
+constexpr float kMatteTrust = 0.0008f;
 // A pixel whose difference from the scene lands this far, in luma, from what its matte predicts
 // changed its HUD and starts its matte over.
 constexpr float kMatteBreak = 0.12f;
@@ -150,8 +148,6 @@ constexpr float kSampleWeight = 0.12f;  // a new sample against history; SGSR 2'
 // Velocity in a 10-bit unorm buffer is packed as sign(m) sqrt(|m|) / 2 + this, m the move in
 // texture coordinates (Genshin's motion vector pass).
 constexpr float kPackedVelocityZero = 127.0f / 255.0f;
-// A G-buffer channel at or above this confidence is fed to frame generation.
-constexpr float kGBufferTrusted = 0.8f;
 constexpr uint64_t kFenceTimeoutNs = 1'000'000'000;
 constexpr int64_t kRefreshCheckNs = 1'000'000'000;
 constexpr uint32_t kMaxWaits = 16;
@@ -175,6 +171,7 @@ enum MotionPass { kSearch = 0, kCandidates, kPropagate, kRefine, kMedian, kGloba
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout)    \
     X(DestroyPipelineLayout) X(CreateShaderModule) X(DestroyShaderModule)                 \
     X(CreateComputePipelines) X(CreateGraphicsPipelines) X(DestroyPipeline)               \
+    X(CreatePipelineCache) X(DestroyPipelineCache)                                        \
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer)   \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets)            \
     X(UpdateDescriptorSets) X(CreateCommandPool) X(DestroyCommandPool)                    \
@@ -395,19 +392,11 @@ struct Swapchain {
     VkDescriptorSet pyramidSet[2][kLevels] = {};
     std::vector<Dispatch> motion[2];
     VkDescriptorSet outputSet[2] = {};
+    bool hasHeld[2] = {};
     int current = 0;
 
-    // AFME as the motion engine: depth and motion stand in until the game's are tapped.
+    // Scene layer state (Lapis HUD/sharp/mask/matte separation).
     struct {
-        void* engine = nullptr;
-        float scale = 0.0f;  // phase AFME is set to
-        bool primed = false;  // constant inputs cleared, output a colour attachment
-        Image depth[2];       // reversed, at the far plane
-        bool depthFed[2] = {};  // holds the game's depth, not the far clear
-        Image motion[2];      // RG32F, zero
-        Image output;         // the generated frame, swapchain format
-        Image still;          // a zero field: the output pass reproduces `output` as it is
-        VkDescriptorSet set = VK_NULL_HANDLE;
         Image thumb[2];  // the real frame and its scene, kThumbWidth x kThumbHeight
         VkBuffer probe = VK_NULL_HANDLE;
         VkDeviceMemory probeMemory = VK_NULL_HANDLE;
@@ -426,18 +415,6 @@ struct Swapchain {
         // graded then, as with no scene.
         bool covered = false;
         int hidden = 0;
-        bool composing = false;  // this real frame's estimate ran on the scene layer
-        // AFME rebuilds a ring of kAfmeSlots per-estimate objects and frees the one it reuses:
-        // the estimate kAfmeSlots calls back must have left the GPU. One fence per slot, behind
-        // the submission that carried it.
-        VkFence done[kAfmeSlots] = {};
-        bool pending[kAfmeSlots] = {};
-        uint32_t calls = 0;
-        int signal = -1;  // slot the output just recorded needs fenced after its submission
-        // One estimate per real frame: it costs several ms of GPU at frame size, and the
-        // pacer may ask for more generated frames than that; those show the same estimate.
-        bool fresh = false;
-        bool active = false;  // this frame generates through AFME: made, and the game's choice
 
         // The scene layer, beside each held real frame: `sharp`, the game's 3D before its HUD at
         // swapchain size (upscaled or not, through Kelir's scene band and stage A), and `hud` and
@@ -453,10 +430,10 @@ struct Swapchain {
         VkFramebuffer hudFb[2] = {};
         VkFramebuffer heldFb[2] = {};  // the held frames, composed from the layer
         bool hasSharp[2] = {};
+        int hudMissStreak = 0;
         bool sgsr[2] = {};  // upscaled through SGSR rather than resampled
         int method[2] = {};  // 0 resampled, 1 SGSR 1, 2 SGSR 2
         VkDescriptorSet upReal[2] = {};      // the 3D, HUD layer, mask
-        VkDescriptorSet upCompose[2] = {};   // AFME's frame, HUD layer, mask
         // Luwes's own motion on the 3D alone: its pyramid's source, and the warp of both frames'
         // 3D under this frame's HUD layer and mask.
         VkDescriptorSet scenePyramid[2] = {};
@@ -585,6 +562,17 @@ struct Swapchain {
     Capture capture;
     GBufferFeed gbuffer;  // debug.framefx.gbuffer
     bool gbufferConfigured = false;
+    // Clean-room Adreno hardware VK_NV_optical_flow state + 2-pass of_refine.comp targets.
+    bool hwOpticalFlow = false;
+    uint32_t ofGridW = 0;
+    uint32_t ofGridH = 0;
+    uint32_t ofGridSize = 8;
+    afme::OfSessionState ofState = {};
+    VkOpticalFlowSessionNV ofSession[2] = {};
+    Image hwFlow[2];
+    Image ofMid[2];
+    Image ofRefined[2];
+    VkDescriptorSet ofRefineSet[2][2] = {};
     VkQueryPool timer = VK_NULL_HANDLE;  // kFrames x kTimestamps
     int captureLeft = 0;
     uint32_t captureFrame = 0;
@@ -599,7 +587,7 @@ struct Output {
 
 enum ModuleIndex {
     kVert, kPyramid, kMotion, kOut, kUpscale, kHud, kDepth, kAo, kFocus, kScene, kTemporal,
-    kTemporalUp, kGi, kTranspose, kHint, kDense, kSplat, kSun, kModules
+    kTemporalUp, kGi, kTranspose, kHint, kDense, kSplat, kSun, kOfRefine, kModules
 };
 
 struct Device {
@@ -608,16 +596,22 @@ struct Device {
     framefx_vk_instance instance = {};
     Fns vk;
     bool usable = false;  // driver entry points and memory properties at hand
+    bool opticalFlow = false;
+    bool subgroupControl = false;
+    uint32_t ofMinWidth = 0;
+    uint32_t ofMinHeight = 0;
+    uint32_t ofMaxWidth = 0;
+    uint32_t ofMaxHeight = 0;
+    uint32_t ofGridMask = 0;
+    PFN_vkCreateOpticalFlowSessionNV CreateOpticalFlowSessionNV = nullptr;
+    PFN_vkDestroyOpticalFlowSessionNV DestroyOpticalFlowSessionNV = nullptr;
+    PFN_vkBindOpticalFlowSessionImageNV BindOpticalFlowSessionImageNV = nullptr;
+    PFN_vkCmdOpticalFlowExecuteNV CmdOpticalFlowExecuteNV = nullptr;
     VkPhysicalDeviceMemoryProperties memory = {};
     float timestampPeriod = 0.0f;  // ns per tick, 0 without timestamps on graphics queues
     std::vector<std::pair<VkQueue, uint32_t>> queues;
     std::unordered_map<VkSwapchainKHR, std::unique_ptr<Swapchain>> swapchains;
 
-    // Set when the device was made with what AFME needs. AFME calls through the loader, whose
-    // dispatch for the device exists only once creation returned: it is first asked at a
-    // swapchain's allocation.
-    const afme::Api* afme = nullptr;
-    bool afmeChecked = false;
 
     bool built = false;
     bool broken = false;
@@ -633,6 +627,7 @@ struct Device {
     VkRenderPass r8Pass = VK_NULL_HANDLE;
     VkPipeline pyramid = VK_NULL_HANDLE;
     VkPipeline motion = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;
     std::vector<Output> outputs;
     VkDescriptorSetLayout upscaleLayout = VK_NULL_HANDLE;
     VkPipelineLayout upscalePipe = VK_NULL_HANDLE;
@@ -669,6 +664,9 @@ struct Device {
     VkDescriptorSetLayout splatLayout = VK_NULL_HANDLE;  // splat.comp
     VkPipelineLayout splatPipe = VK_NULL_HANDLE;
     VkPipeline splat = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ofRefineLayout = VK_NULL_HANDLE;  // of_refine.comp
+    VkPipelineLayout ofRefinePipe = VK_NULL_HANDLE;
+    VkPipeline ofRefine = VK_NULL_HANDLE;
     VkPipeline gi = VK_NULL_HANDLE;
     VkPipeline hint = VK_NULL_HANDLE;   // hint.frag, on the temporal layout
     VkPipeline dense = VK_NULL_HANDLE;  // dense.frag, on the gi layout
@@ -983,20 +981,28 @@ VkPipeline makeGraphics(Device& d, VkShaderModule fragment, VkPipelineLayout lay
     info.layout = layout;
     info.renderPass = pass;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    d.vk.CreateGraphicsPipelines(d.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    d.vk.CreateGraphicsPipelines(d.device, d.cache, 1, &info, nullptr, &pipeline);
     return pipeline;
 }
 
-VkPipeline makeCompute(Device& d, VkShaderModule module, VkPipelineLayout layout) {
+VkPipeline makeCompute(Device& d, VkShaderModule module, VkPipelineLayout layout,
+                       bool forceWave64 = false) {
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subSize = {};
+    subSize.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    subSize.requiredSubgroupSize = 64;
     VkComputePipelineCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     info.stage.module = module;
     info.stage.pName = "main";
+    if (forceWave64 && d.subgroupControl) {
+        info.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        info.stage.pNext = &subSize;
+    }
     info.layout = layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    d.vk.CreateComputePipelines(d.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    d.vk.CreateComputePipelines(d.device, d.cache, 1, &info, nullptr, &pipeline);
     return pipeline;
 }
 
@@ -1022,6 +1028,8 @@ bool build(Device& d) {
     d.densePipe = makePipelineLayout(d, d.denseLayout);
     d.splatLayout = makeLayout(d, 1, 2, VK_SHADER_STAGE_COMPUTE_BIT);
     d.splatPipe = makePipelineLayout(d, d.splatLayout);
+    d.ofRefineLayout = makeLayout(d, 7, 1, VK_SHADER_STAGE_COMPUTE_BIT);
+    d.ofRefinePipe = makePipelineLayout(d, d.ofRefineLayout);
     d.bandPipe = makePipelineLayout(d, d.bandLayout, 128);
     d.temporalLayout = makeLayout(d, 2, 0, VK_SHADER_STAGE_FRAGMENT_BIT);
     d.temporalPipe = makePipelineLayout(d, d.temporalLayout);
@@ -1046,18 +1054,22 @@ bool build(Device& d) {
             &shaders::kDenseFragSpirv,
             &shaders::kSplatCompSpirv,
             &shaders::kSunFragSpirv,
+            &shaders::kOfRefineCompSpirv,
     };
     bool ok = d.linear && d.nearest && d.pyramidPipe && d.motionPipe && d.outputPipe &&
             d.upscalePipe && d.hudPipe && d.bandPipe && d.temporalPipe && d.temporalUpPipe &&
-            d.giPipe;
+            d.giPipe && d.ofRefinePipe;
     for (int i = 0; i < kModules && ok; i++) {
         d.modules[i] = makeModule(d, *spirv[i]);
         ok = d.modules[i] != VK_NULL_HANDLE;
     }
     if (ok) {
+        VkPipelineCacheCreateInfo cache = {};
+        cache.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        d.vk.CreatePipelineCache(d.device, &cache, nullptr, &d.cache);
         d.r8Pass = makeRenderPass(d, {VK_FORMAT_R8_UNORM}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         d.pyramid = makeGraphics(d, d.modules[kPyramid], d.pyramidPipe, d.r8Pass);
-        d.motion = makeCompute(d, d.modules[kMotion], d.motionPipe);
+        d.motion = makeCompute(d, d.modules[kMotion], d.motionPipe, true);
         d.hudPass = makeRenderPass(d, {kHudFormat, kMaskFormat, kMatteFormat},
                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         d.hud = makeGraphics(d, d.modules[kHud], d.hudPipe, d.hudPass, nullptr, 3);
@@ -1070,11 +1082,12 @@ bool build(Device& d) {
         d.gi = makeGraphics(d, d.modules[kGi], d.giPipe, d.motionPass);
         d.hint = makeGraphics(d, d.modules[kHint], d.temporalPipe, d.motionPass);
         d.dense = makeGraphics(d, d.modules[kDense], d.densePipe, d.motionPass);
-        d.splat = makeCompute(d, d.modules[kSplat], d.splatPipe);
+        d.splat = makeCompute(d, d.modules[kSplat], d.splatPipe, true);
+        d.ofRefine = makeCompute(d, d.modules[kOfRefine], d.ofRefinePipe, true);
         d.sun = makeGraphics(d, d.modules[kSun], d.bandPipe, d.motionPass);
         ok = d.r8Pass && d.pyramid && d.motion && d.hudPass && d.hud && d.distancePass &&
                 d.depth && d.ao && d.focus && d.motionPass && d.temporal && d.gi && d.hint &&
-                d.dense && d.splat && d.sun;
+                d.dense && d.splat && d.ofRefine && d.sun;
     }
     d.built = ok;
     d.broken = !ok;
@@ -1243,7 +1256,7 @@ void destroyDeviceObjects(Device& d) {
     d.temporalUps.clear();
     for (VkPipeline p :
          {d.pyramid, d.motion, d.hud, d.depth, d.ao, d.focus, d.temporal, d.gi, d.hint, d.dense,
-          d.splat, d.sun, d.rays, d.history}) {
+          d.splat, d.ofRefine, d.sun, d.rays, d.history}) {
         if (p != VK_NULL_HANDLE) d.vk.DestroyPipeline(d.device, p, nullptr);
     }
     for (VkRenderPass p : {d.r8Pass, d.hudPass, d.distancePass, d.motionPass}) {
@@ -1254,18 +1267,21 @@ void destroyDeviceObjects(Device& d) {
     }
     for (VkPipelineLayout l : {d.pyramidPipe, d.motionPipe, d.outputPipe, d.upscalePipe, d.hudPipe,
                                d.bandPipe, d.temporalPipe, d.temporalUpPipe, d.giPipe,
-                               d.densePipe, d.splatPipe, d.raysPipe, d.historyPipe}) {
+                               d.densePipe, d.splatPipe, d.ofRefinePipe, d.raysPipe,
+                               d.historyPipe}) {
         if (l != VK_NULL_HANDLE) d.vk.DestroyPipelineLayout(d.device, l, nullptr);
     }
     for (VkDescriptorSetLayout l : {d.pyramidLayout, d.motionLayout, d.outputLayout,
                                     d.upscaleLayout, d.hudLayout, d.bandLayout, d.temporalLayout,
                                     d.temporalUpLayout, d.giLayout, d.denseLayout,
-                                    d.splatLayout, d.raysLayout, d.historyLayout}) {
+                                    d.splatLayout, d.ofRefineLayout, d.raysLayout,
+                                    d.historyLayout}) {
         if (l != VK_NULL_HANDLE) d.vk.DestroyDescriptorSetLayout(d.device, l, nullptr);
     }
     for (VkSampler s : {d.linear, d.nearest}) {
         if (s != VK_NULL_HANDLE) d.vk.DestroySampler(d.device, s, nullptr);
     }
+    if (d.cache != VK_NULL_HANDLE) d.vk.DestroyPipelineCache(d.device, d.cache, nullptr);
 }
 
 // ---- Capture ---------------------------------------------------------------------------------
@@ -1603,15 +1619,6 @@ void waitFrames(Device& d, Swapchain& sc) {
         f.pending = false;
         harvest(d, sc, f);
     }
-    for (int j = 0; j < kAfmeSlots; j++) {
-        if (!sc.afme.pending[j] || sc.afme.done[j] == VK_NULL_HANDLE) continue;
-        if (d.vk.WaitForFences(d.device, 1, &sc.afme.done[j], VK_TRUE, kFenceTimeoutNs) !=
-            VK_SUCCESS) {
-            timedOut = true;
-        }
-        d.vk.ResetFences(d.device, 1, &sc.afme.done[j]);
-        sc.afme.pending[j] = false;
-    }
     if (timedOut) d.vk.DeviceWaitIdle(d.device);
 }
 
@@ -1677,6 +1684,19 @@ void freeAnalysis(Device& d, Swapchain& sc) {
         for (Image& image : level) freeImage(d, image);
     }
     freeImage(d, sc.global);
+    for (int p = 0; p < 2; p++) {
+        if (sc.ofSession[p] != VK_NULL_HANDLE && d.DestroyOpticalFlowSessionNV != nullptr) {
+            d.DestroyOpticalFlowSessionNV(d.device, sc.ofSession[p], nullptr);
+        }
+        sc.ofSession[p] = VK_NULL_HANDLE;
+        freeImage(d, sc.hwFlow[p]);
+        freeImage(d, sc.ofMid[p]);
+        freeImage(d, sc.ofRefined[p]);
+        sc.ofRefineSet[p][0] = sc.ofRefineSet[p][1] = VK_NULL_HANDLE;
+    }
+    sc.hwOpticalFlow = false;
+    sc.ofGridW = 0;
+    sc.ofGridH = 0;
     auto& v = sc.velocity;
     if (v.fb != VK_NULL_HANDLE) d.vk.DestroyFramebuffer(d.device, v.fb, nullptr);
     v.fb = VK_NULL_HANDLE;
@@ -1700,16 +1720,6 @@ void freeAnalysis(Device& d, Swapchain& sc) {
         sc.frames[i].velocityRead = false;
     }
     v.written = false;
-    for (int j = 0; j < kAfmeSlots; j++) {
-        if (sc.afme.done[j] == VK_NULL_HANDLE) continue;
-        if (sc.afme.pending[j]) {
-            d.vk.WaitForFences(d.device, 1, &sc.afme.done[j], VK_TRUE, kFenceTimeoutNs);
-        }
-        d.vk.DestroyFence(d.device, sc.afme.done[j], nullptr);
-    }
-    if (sc.afme.engine != nullptr) d.afme->destroy(sc.afme.engine);
-    for (Image& image : sc.afme.depth) freeImage(d, image);
-    for (Image& image : sc.afme.motion) freeImage(d, image);
     freeUpright(d, sc);
     for (VkFramebuffer fb : {sc.afme.sharpFb[0], sc.afme.sharpFb[1], sc.afme.sharpRawFb,
                              sc.afme.hudFb[0], sc.afme.hudFb[1], sc.afme.heldFb[0],
@@ -1735,8 +1745,6 @@ void freeAnalysis(Device& d, Swapchain& sc) {
     if (sc.upTimer != VK_NULL_HANDLE) d.vk.DestroyQueryPool(d.device, sc.upTimer, nullptr);
     sc.upTimer = VK_NULL_HANDLE;
     sc.upGpuNs = 0;
-    freeImage(d, sc.afme.output);
-    freeImage(d, sc.afme.still);
     sc.afme = {};
     freeTemporal(d, sc);
     for (VkFramebuffer fb : {sc.game.resampledFb, sc.game.colorFb[0], sc.game.colorFb[1]}) {
@@ -2055,11 +2063,11 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
     // in flight for the HUD layer and one per view of the scene.
     // + one per image of the game's own, to resample it.
     constexpr uint32_t kSets =
-            2 * (kLevels + kMotionSets + 1) + 12 + 3 * kFrames + kSources + kMaxGameImages;
+            2 * (kLevels + kMotionSets + 1) + 16 + 3 * kFrames + kSources + kMaxGameImages;
     const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             2 * (kLevels + 6 * kMotionSets + 5) + 44 + 10 * kFrames + kSources + kMaxGameImages},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMotionSets + 2},
+             2 * (kLevels + 6 * kMotionSets + 5) + 72 + 10 * kFrames + kSources + kMaxGameImages},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMotionSets + 6},
     };
     VkDescriptorPoolCreateInfo pool = {};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2159,6 +2167,110 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
         sc.outputSet[p] = allocate(d.outputLayout);
         bind(sc.outputSet[p], {held, previous, phase, held, held}, nullptr);
     }
+    if (generation && d.opticalFlow) {
+        const uint32_t lw = levelWidth(sc, 0);
+        const uint32_t lh = levelHeight(sc, 0);
+        afme::framefx_afme_session_reset(&sc.ofState);
+        afme::OfSessionConfig ofCfg = {};
+        ofCfg.input_width = lw;
+        ofCfg.input_height = lh;
+        ofCfg.min_width = d.ofMinWidth;
+        ofCfg.min_height = d.ofMinHeight;
+        ofCfg.max_width = d.ofMaxWidth;
+        ofCfg.max_height = d.ofMaxHeight;
+        ofCfg.grid_size = 8;
+        ofCfg.perf_level = afme::kOfPerfMedium;
+        ofCfg.target_budget_ns = 3'000'000ULL;
+        ofCfg.fallback_streak_limit = 5;
+        ofCfg.recover_streak_limit = 60;
+        ofCfg.supported_grids_mask = d.ofGridMask;
+        ofCfg.is_video = 0;
+        const afme::OfSessionDecision ofDec =
+                afme::framefx_afme_session_configure(&sc.ofState, &ofCfg);
+        if (ofDec.use_hw_ofe != 0) {
+            const VkImageUsageFlags ofUsage =
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+            const VkOpticalFlowGridSizeFlagBitsNV gridBit =
+                    ofDec.grid_size == 4 ? VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV
+                                         : VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV;
+            bool ofOk = true;
+            for (int p = 0; p < 2 && ofOk; p++) {
+                ofOk = makeImage(d, &sc.hwFlow[p], VK_FORMAT_R16G16B16A16_SFLOAT, ofDec.grid_width,
+                                 ofDec.grid_height, ofUsage) &&
+                        makeImage(d, &sc.ofMid[p], VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  ofDec.grid_width, ofDec.grid_height, ofUsage) &&
+                        makeImage(d, &sc.ofRefined[p], VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  ofDec.grid_width, ofDec.grid_height, ofUsage);
+            }
+            for (int p = 0; p < 2 && ofOk; p++) {
+                VkOpticalFlowSessionCreateInfoNV sInfo = {};
+                sInfo.sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_SESSION_CREATE_INFO_NV;
+                sInfo.width = lw;
+                sInfo.height = lh;
+                sInfo.imageFormat = VK_FORMAT_R8_UNORM;
+                sInfo.flowVectorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                sInfo.outputGridSize = gridBit;
+                sInfo.hintGridSize = VK_OPTICAL_FLOW_GRID_SIZE_UNKNOWN_NV;
+                sInfo.performanceLevel = VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM_NV;
+                ofOk = d.CreateOpticalFlowSessionNV(d.device, &sInfo, nullptr,
+                                                    &sc.ofSession[p]) == VK_SUCCESS;
+                if (ofOk) {
+                    const int q = 1 - p;
+                    ofOk = d.BindOpticalFlowSessionImageNV(
+                                   d.device, sc.ofSession[p],
+                                   VK_OPTICAL_FLOW_SESSION_BINDING_POINT_INPUT_NV,
+                                   sc.luma[p][0].view, VK_IMAGE_LAYOUT_GENERAL) == VK_SUCCESS &&
+                            d.BindOpticalFlowSessionImageNV(
+                                    d.device, sc.ofSession[p],
+                                    VK_OPTICAL_FLOW_SESSION_BINDING_POINT_REFERENCE_NV,
+                                    sc.luma[q][0].view, VK_IMAGE_LAYOUT_GENERAL) == VK_SUCCESS &&
+                            d.BindOpticalFlowSessionImageNV(
+                                    d.device, sc.ofSession[p],
+                                    VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV,
+                                    sc.hwFlow[p].view, VK_IMAGE_LAYOUT_GENERAL) == VK_SUCCESS;
+                }
+                if (ofOk) {
+                    sc.ofRefineSet[p][0] = allocate(d.ofRefineLayout);
+                    sc.ofRefineSet[p][1] = allocate(d.ofRefineLayout);
+                    ofOk = sc.ofRefineSet[p][0] != VK_NULL_HANDLE &&
+                            sc.ofRefineSet[p][1] != VK_NULL_HANDLE;
+                }
+                if (ofOk) {
+                    const int q = 1 - p;
+                    const Binding raw = {sc.hwFlow[p].view, general, d.nearest};
+                    const Binding lCur = {sc.luma[p][0].view, read, d.linear};
+                    const Binding lPrev = {sc.luma[q][0].view, read, d.linear};
+                    const Binding midIn = {sc.ofMid[p].view, general, d.nearest};
+                    const Binding midOut = {sc.ofMid[p].view, general, VK_NULL_HANDLE};
+                    const Binding refOut = {sc.ofRefined[p].view, general, VK_NULL_HANDLE};
+                    bind(sc.ofRefineSet[p][0], {raw, raw, lCur, lCur, lCur, raw, lPrev}, &midOut);
+                    bind(sc.ofRefineSet[p][1], {raw, raw, lCur, lCur, lCur, midIn, lPrev}, &refOut);
+                }
+            }
+            if (ofOk) {
+                sc.hwOpticalFlow = true;
+                sc.ofGridW = ofDec.grid_width;
+                sc.ofGridH = ofDec.grid_height;
+                sc.ofGridSize = ofDec.grid_size;
+                ALOGI("luwes: Adreno VK_NV_optical_flow active (%ux%u, grid %ux%u, %upx)",
+                      lw, lh, sc.ofGridW, sc.ofGridH, sc.ofGridSize);
+            } else {
+                ALOGW("luwes: Adreno VK_NV_optical_flow session setup failed (%ux%u, grid %u); "
+                      "falling back to compute block search",
+                      lw, lh, ofDec.grid_size);
+                for (int p = 0; p < 2; p++) {
+                    if (sc.ofSession[p] != VK_NULL_HANDLE) {
+                        d.DestroyOpticalFlowSessionNV(d.device, sc.ofSession[p], nullptr);
+                        sc.ofSession[p] = VK_NULL_HANDLE;
+                    }
+                    freeImage(d, sc.hwFlow[p]);
+                    freeImage(d, sc.ofMid[p]);
+                    freeImage(d, sc.ofRefined[p]);
+                }
+                sc.hwOpticalFlow = false;
+            }
+        }
+    }
     if (generation) {
         for (VkDescriptorSet& set : sc.velocity.sets) set = allocate(d.temporalLayout);
         for (VkDescriptorSet& set : sc.velocity.denseSets) set = allocate(d.denseLayout);
@@ -2170,61 +2282,7 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
              &keys);
         bind(sc.velocity.splatSet, {}, &phase, 2);
     }
-    if (d.afme != nullptr && !d.afmeChecked) {
-        d.afmeChecked = true;
-        afme::Context context = {d.instance.instance, d.device, d.physical};
-        if (afme::BehindAngle()) {
-            ALOGI("luwes: AFME left out: the game's GL is ANGLE");
-            d.afme = nullptr;
-        } else if (d.afme->isSupported(&context)) {
-            ALOGI("luwes: AFME available");
-        } else {
-            ALOGW("luwes: AFME does not support this GPU or driver");
-            d.afme = nullptr;
-        }
-    }
-    if (ok && generation && d.afme != nullptr) {
-        // AFME's frame in, both as the current and the previous one, over a zero field: the
-        // output pass then writes it unchanged and adds Kelir's finish.
-        const VkImageUsageFlags fill = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        for (int j = 0; j < 2 && ok; j++) {
-            ok = makeImage(d, &sc.afme.depth[j], VK_FORMAT_D24_UNORM_S8_UINT, w, h,
-                           fill | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                           VK_IMAGE_ASPECT_DEPTH_BIT) &&
-                    makeImage(d, &sc.afme.motion[j], VK_FORMAT_R32G32_SFLOAT, w, h,
-                              fill | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-        }
-        ok = ok &&
-                makeImage(d, &sc.afme.output, kAfmeFormat, w, h,
-                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                  VK_IMAGE_USAGE_STORAGE_BIT) &&
-                makeImage(d, &sc.afme.still, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, fill);
-        afme::Context context = {d.instance.instance, d.device, d.physical};
-        afme::InitInfo init = {w, h, w, h, afme::kFlags, -0.5f};
-        if (ok) sc.afme.engine = d.afme->init(&context, &init);
-        sc.afme.scale = init.scaleFactor;
-        VkFenceCreateInfo fence = {};
-        fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        for (int j = 0; j < kAfmeSlots && sc.afme.engine != nullptr; j++) {
-            if (d.vk.CreateFence(d.device, &fence, nullptr, &sc.afme.done[j]) != VK_SUCCESS) {
-                d.afme->destroy(sc.afme.engine);
-                sc.afme.engine = nullptr;
-            }
-        }
-        if (sc.afme.engine != nullptr) {
-            sc.afme.set = allocate(d.outputLayout);
-            const Binding output = {sc.afme.output.view, read, d.linear};
-            bind(sc.afme.set,
-                 {output, output, Binding{sc.afme.still.view, read, d.nearest}, output, output},
-                 nullptr);
-        } else {
-            // Luwes's own engine still runs; AFME's images are freed with the rest.
-            ALOGW("luwes: AFME declined %ux%u; using Luwes's own motion", w, h);
-            ok = true;
-        }
-    }
-    // The game's scene, read through Lapis: its orientation first.
-    if (ok && (sc.afme.engine != nullptr || layer)) {
+    if (ok && layer) {
         for (int j = 0; j < 2 && ok; j++) {
             ok = makeImage(d, &sc.afme.thumb[j], kThumbFormat, kThumbWidth, kThumbHeight,
                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -2280,10 +2338,6 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
                       mask},
                      nullptr);
             }
-            if (sc.afme.engine == nullptr) continue;
-            sc.afme.upCompose[p] = allocate(d.outputLayout);
-            bind(sc.afme.upCompose[p],
-                 {Binding{sc.afme.output.view, read, d.nearest}, hud, mask, hud, mask}, nullptr);
         }
         for (auto& source : sc.afme.sources) source.set = allocate(d.upscaleLayout);
         for (VkDescriptorSet& set : sc.afme.hudSets) set = allocate(d.hudLayout);
@@ -2391,8 +2445,7 @@ bool Smaller(const lapis::Tap& scene, VkExtent2D extent) {
 }
 
 // Whether a frame wants the scene layer: the game's 3D to upscale, to grade apart from its HUD,
-// to run Kelir's scene band on, or to show without its HUD (unless the game drew none: Lapis
-// skipped its HUD draws).
+// to run Kelir's scene band on, or to show without its HUD.
 bool wantsLayer(const Config& config, const lapis::Taps& taps, VkExtent2D extent) {
     const kelir::Plan* plan = config.kelir.get();
     const bool grades = !config.lapis.wholeScreen && plan != nullptr && !plan->bypass() &&
@@ -2400,7 +2453,7 @@ bool wantsLayer(const Config& config, const lapis::Taps& taps, VkExtent2D extent
     const bool band =
             plan != nullptr && !plan->peek && plan->sceneCount > 0 && taps.camera.known;
     return (config.upscale.on() && Smaller(taps.scene, extent)) || grades || band ||
-            (config.lapis.hideHud && !taps.hudSkipped);
+            config.lapis.hideHud;
 }
 
 // Whether those passes are worth keeping up over the whole frame while a scene is missing.
@@ -3738,7 +3791,7 @@ bool recordHud(Device& d, Swapchain& sc, VkCommandBuffer cb, Frame& frame, uint3
             kHudOpaque,
             0.0f,
             0.0f,
-            // The previous real frame ran this pass too, into the other matte.
+            // The previous real frame ran this pass too (never carry a stale matte across misses).
             sc.afme.hasSharp[1 - cur] && known ? 1.0f : 0.0f,
             kMatteDecay,
             kMatteTrust,
@@ -4033,53 +4086,6 @@ void recordGBufferCapture(Device& d, Swapchain& sc, VkCommandBuffer cb, Frame& f
     sc.capture.note(line);
 }
 
-// The game's depth into AFME's slot for this frame, when the G-buffer feed trusts it.
-void recordAfmeDepth(Device& d, Swapchain& sc, VkCommandBuffer cb, const lapis::Taps& taps) {
-    const GBufferOutput& g = sc.gbuffer.last();
-    const lapis::Tap& depth = taps.depth;
-    Image& slot = sc.afme.depth[sc.current];
-    if (!sc.gbuffer.feedsAfme() || sc.afme.engine == nullptr || slot.image == VK_NULL_HANDLE ||
-        g.depth < kGBufferTrusted || taps.held || taps.turned || depth.image == VK_NULL_HANDLE ||
-        depth.format != VK_FORMAT_D24_UNORM_S8_UINT ||
-        (depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
-        sc.afme.depthFed[sc.current] = false;
-        return;
-    }
-    const Fns& vk = d.vk;
-    noteTap(d, depth.id);
-    const VkImageAspectFlags ds = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    const VkImageLayout ro = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-    const VkImageLayout src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    imageBarrier(vk, cb, depth.image, depth.layout, src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                 VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                 VK_ACCESS_TRANSFER_READ_BIT, ds);
-    imageBarrier(vk, cb, slot.image, ro, dst, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, ds);
-    const int32_t w = static_cast<int32_t>(depth.width);
-    const int32_t h = static_cast<int32_t>(depth.height);
-    VkImageBlit blit = {};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    blit.dstSubresource = blit.srcSubresource;
-    blit.srcOffsets[1] = {w, h, 1};
-    // The scene AFME reads is upright; depth turns the way the colour did.
-    const bool flipY = (sc.afme.orientation & 1) != 0;
-    const bool flipX = (sc.afme.orientation & 2) != 0;
-    const auto dw = static_cast<int32_t>(sc.extent.width);
-    const auto dh = static_cast<int32_t>(sc.extent.height);
-    blit.dstOffsets[0] = {flipX ? dw : 0, flipY ? dh : 0, 0};
-    blit.dstOffsets[1] = {flipX ? 0 : dw, flipY ? 0 : dh, 1};
-    vk.CmdBlitImage(cb, depth.image, src, slot.image, dst, 1, &blit, VK_FILTER_NEAREST);
-    imageBarrier(vk, cb, slot.image, dst, ro, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                 VK_ACCESS_SHADER_READ_BIT, ds);
-    imageBarrier(vk, cb, depth.image, src, depth.layout, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                 VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, ds);
-    sc.afme.depthFed[sc.current] = true;
-}
-
 // Scores this frame's taps; Luwes and AFME use the result from the next analysis on.
 void updateGBuffer(Swapchain& sc, const lapis::Taps& taps, int64_t now) {
     GBufferInput in;
@@ -4369,6 +4375,21 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            if (sc.hwOpticalFlow) {
+                for (int p = 0; p < 2; p++) {
+                    imageBarrier(vk, cb, sc.luma[p][0].image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                    for (const Image* img : {&sc.hwFlow[p], &sc.ofMid[p], &sc.ofRefined[p]}) {
+                        imageBarrier(vk, cb, img->image, VK_IMAGE_LAYOUT_UNDEFINED,
+                                     VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_ACCESS_SHADER_WRITE_BIT);
+                    }
+                }
+            }
         }
         // The output pass binds the previous frame too, before one was ever held.
         imageBarrier(vk, cb, sc.color[1 - cur].image, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -4385,40 +4406,6 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
             }
         }
         sc.primed = true;
-    }
-    sc.afme.fresh = true;
-    if (sc.afme.engine != nullptr && !sc.afme.primed) {
-        const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        const VkImageAspectFlags ds = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-        const VkImageSubresourceRange color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        const VkImageSubresourceRange depth = {ds, 0, 1, 0, 1};
-        const VkClearColorValue zero = {};
-        const VkClearDepthStencilValue far = {0.0f, 0};
-        for (int j = 0; j < 2; j++) {
-            imageBarrier(vk, cb, sc.afme.depth[j].image, VK_IMAGE_LAYOUT_UNDEFINED, dst,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_ACCESS_TRANSFER_WRITE_BIT, ds);
-            vk.CmdClearDepthStencilImage(cb, sc.afme.depth[j].image, dst, &far, 1, &depth);
-            imageBarrier(vk, cb, sc.afme.depth[j].image, dst,
-                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, ds);
-        }
-        for (Image* image : {&sc.afme.motion[0], &sc.afme.motion[1], &sc.afme.still}) {
-            imageBarrier(vk, cb, image->image, VK_IMAGE_LAYOUT_UNDEFINED, dst,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_ACCESS_TRANSFER_WRITE_BIT);
-            vk.CmdClearColorImage(cb, image->image, dst, &zero, 1, &color);
-            imageBarrier(vk, cb, image->image, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_ACCESS_SHADER_READ_BIT);
-        }
-        imageBarrier(vk, cb, sc.afme.output.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
-                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-        sc.afme.primed = true;
     }
     sc.realFrames++;
     // A turned scene keeps its depth, read across; the game's motion and matrices stay behind.
@@ -4448,22 +4435,32 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
     }
     const bool tapped = taps != nullptr;  // the caller wants the layer, or AFME the scene
     if (tapped && taps->scene.image != sc.afme.probed) {
+        const bool sameGeom = sc.afme.orientation >= 0 &&
+                taps->scene.width == sc.afme.probedWidth &&
+                taps->scene.height == sc.afme.probedHeight &&
+                taps->scene.format == sc.afme.probedFormat;
         sc.afme.probed = taps->scene.image;
         sc.afme.probedWidth = taps->scene.width;
         sc.afme.probedHeight = taps->scene.height;
         sc.afme.probedFormat = taps->scene.format;
-        sc.afme.orientation = storedOrientation(sc, taps->scene);
-        sc.afme.candidate = -1;
-        sc.afme.agree = 0;
-        sc.afme.covered = false;
-        sc.afme.hidden = 0;
+        if (!sameGeom) {
+            sc.afme.orientation = storedOrientation(sc, taps->scene);
+            sc.afme.candidate = -1;
+            sc.afme.agree = 0;
+            sc.afme.covered = false;
+            sc.afme.hidden = 0;
+        }
     }
     // A flat frame votes for nothing, and some scenes need no vote: one presented in place, or
     // one the frame's own copies and blits carry to the screen.
-    if (tapped && sc.afme.orientation < 0 && taps->scene.upright) sc.afme.orientation = 0;
+    if (tapped && sc.afme.orientation < 0 && taps->scene.upright) {
+        sc.afme.orientation = 0;
+        storeOrientation(sc);
+    }
     if (tapped && sc.afme.orientation < 0 && taps->scene.orientation >= 0 &&
         taps->scene.orientationExact) {
         sc.afme.orientation = taps->scene.orientation;
+        storeOrientation(sc);
         ALOGI("luwes: the game's commands carry its scene to the screen%s",
               sc.afme.orientation == 0 ? " upright" : (sc.afme.orientation & 1) ? " upside down"
                                                                                  : " mirrored");
@@ -4510,10 +4507,9 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                      VK_ACCESS_SHADER_READ_BIT);
     };
     if (capture != nullptr && tapped && !taps->held) recordGBufferCapture(d, sc, cb, *capture, *taps);
-    if (tapped) recordAfmeDepth(d, sc, cb, *taps);
     // AFME generates from the layers of both frames, and the output pass composes from them: the
     // held frame and its pyramid are for Luwes's own motion, or AFME without the frame before's.
-    const bool held = generation && (!sc.afme.active || !sc.afme.hasSharp[1 - cur]);
+    const bool held = generation;
     const lapis::Tap* s = tapped ? &taps->scene : nullptr;
     if (s != nullptr && sc.afme.orientation >= 0 && !sc.afme.covered &&
         sc.afme.upReal[cur] != VK_NULL_HANDLE && (s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
@@ -4536,10 +4532,14 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                 temporalReady(*taps, sc.extent)
                 ? taps
                 : nullptr;
+        const bool needHeld = held && (!sc.afme.hasSharp[1 - cur] ||
+                                       sc.afme.sceneWarp[cur] == VK_NULL_HANDLE);
         sc.afme.hasSharp[cur] =
                 recordSharp(d, sc, cb, frame, *s, band, sgsr, temporal, stage, stamp) &&
-                recordHud(d, sc, cb, frame, appIndex, *s) && (!held || recordHeld(d, sc, cb));
+                recordHud(d, sc, cb, frame, appIndex, *s) && (!needHeld || recordHeld(d, sc, cb));
         if (sc.afme.hasSharp[cur]) {
+            sc.hasHeld[cur] = needHeld;
+            sc.afme.hudMissStreak = 0;
             stamp(held ? "held" : "hud");
             sc.afme.sgsr[cur] = sgsr;
             if (sc.afme.upscaled != s->id) {
@@ -4560,6 +4560,10 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                 : sc.afme.covered ? "the scene is covered"
                 : sc.afme.upReal[cur] == VK_NULL_HANDLE ? "no layer images"
                                                         : "the scene cannot be sampled";
+    }
+    if (!sc.afme.hasSharp[cur]) {
+        sc.hasHeld[cur] = true;
+        if (sc.afme.hudMissStreak < 10) sc.afme.hudMissStreak++;
     }
     // The accumulation goes on only from a frame that added to it.
     if (!sc.afme.hasSharp[cur] || sc.afme.method[cur] != 2) sc.temporal.valid = false;
@@ -4631,8 +4635,10 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
     if (timed) vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer, base + 1);
 
     // The pyramid of every held frame while generating, so the motion search always has the
-    // previous one.
-    for (int k = 0; k < kLevels && (held || !sc.afme.hasSharp[cur]) && generation; k++) {
+    // previous one. Adreno hardware optical flow only reads level 0 (1/2 res).
+    const bool useHwOfPyr = sc.hwOpticalFlow && !Engine::get().config().luwes.ownEngine;
+    const int pyrLevels = useHwOfPyr ? 1 : kLevels;
+    for (int k = 0; k < pyrLevels && (held || !sc.afme.hasSharp[cur]) && generation; k++) {
         const float sw = static_cast<float>(k == 0 ? sc.extent.width : levelWidth(sc, k - 1));
         const float sh = static_cast<float>(k == 0 ? sc.extent.height : levelHeight(sc, k - 1));
         const float params[16] = {1.0f / sw, 1.0f / sh, k == 0 ? 1.0f : 0.0f};
@@ -4659,29 +4665,81 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
         static const bool abOff =
                 android::base::GetProperty("debug.framefx.luwes_game_velocity", "") == "off";
         const bool useGame = gv.written && gv.kind != 0 && !abOff;
-        vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.motion);
-        for (const Dispatch& m : sc.motion[cur]) {
-            const uint32_t bw = levelWidth(sc, m.level) / 8;
-            const uint32_t bh = levelHeight(sc, m.level) / 8;
-            const float params[16] = {static_cast<float>(m.pass),
-                                      static_cast<float>(kSearchRadius),
-                                      kSmoothness,
-                                      static_cast<float>(1 << (kLevels - 1 - m.level)),
-                                      useGame ? static_cast<float>(gv.kind) : 0.0f,
-                                      gv.bias,
-                                      gv.scale[0],
-                                      gv.scale[1],
-                                      gv.flipped ? 1.0f : 0.0f,
-                                      static_cast<float>(2 << m.level),
-                                      static_cast<float>(1 << std::max(m.level - kFinest, 0))};
-            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.motionPipe, 0, 1,
-                                     &m.set, 0, nullptr);
-            vk.CmdPushConstants(cb, d.motionPipe, VK_SHADER_STAGE_ALL, 0, 64, params);
-            if (m.pass == kGlobal) {
-                vk.CmdDispatch(cb, 1, 1, 1);
-            } else {
-                vk.CmdDispatch(cb, bw, bh, 1);  // a workgroup per block
-            }
+        const bool useHwOf = sc.hwOpticalFlow && !Engine::get().config().luwes.ownEngine;
+        if (useHwOf) {
+            const int prev = 1 - cur;
+            const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier preOf[3] = {};
+            preOf[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            preOf[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            preOf[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            preOf[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            preOf[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            preOf[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preOf[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            preOf[0].image = sc.luma[cur][0].image;
+            preOf[0].subresourceRange = colorRange;
+            preOf[1] = preOf[0];
+            preOf[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            preOf[1].image = sc.luma[prev][0].image;
+            preOf[2] = preOf[0];
+            preOf[2].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            preOf[2].dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            preOf[2].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            preOf[2].image = sc.hwFlow[cur].image;
+            vk.CmdPipelineBarrier(
+                    cb,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 3, preOf);
+            VkOpticalFlowExecuteInfoNV exec = {};
+            exec.sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV;
+            d.CmdOpticalFlowExecuteNV(cb, sc.ofSession[cur], &exec);
+            VkImageMemoryBarrier postOf[3] = {};
+            postOf[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            postOf[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            postOf[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            postOf[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            postOf[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            postOf[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postOf[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            postOf[0].image = sc.luma[cur][0].image;
+            postOf[0].subresourceRange = colorRange;
+            postOf[1] = postOf[0];
+            postOf[1].image = sc.luma[prev][0].image;
+            postOf[2] = postOf[0];
+            postOf[2].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            postOf[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            postOf[2].image = sc.hwFlow[cur].image;
+            vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                  0, 0, nullptr, 0, nullptr, 3, postOf);
+            vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefine);
+            const uint32_t gx = (sc.ofGridW + 7) / 8;
+            const uint32_t gy = (sc.ofGridH + 7) / 8;
+            // Adreno VK_NV_optical_flow outputs forward flow (cur - prev) in 1/2-res pixels;
+            // negate and double (-2.0) to obtain exact full-frame back vectors (prev - cur).
+            float refineParams[16] = {
+                    0.0f, -2.0f, 0.05f, 0.02f,
+                    0.0f, 1.0f, 4.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 0.0f,
+                    static_cast<float>(sc.alignedWidth), static_cast<float>(sc.alignedHeight),
+                    static_cast<float>(sc.ofGridSize), 8.0f,
+            };
+            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefinePipe, 0, 1,
+                                     &sc.ofRefineSet[cur][0], 0, nullptr);
+            vk.CmdPushConstants(cb, d.ofRefinePipe, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
+            vk.CmdDispatch(cb, gx, gy, 1);
+            memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            refineParams[0] = 1.0f;
+            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefinePipe, 0, 1,
+                                     &sc.ofRefineSet[cur][1], 0, nullptr);
+            vk.CmdPushConstants(cb, d.ofRefinePipe, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
+            vk.CmdDispatch(cb, gx, gy, 1);
             memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_ACCESS_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
@@ -4690,6 +4748,40 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
             if (timed) {
                 vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer,
                                      base + kPassTimestamps + capture->timedPasses++);
+            }
+        } else {
+            vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.motion);
+            for (const Dispatch& m : sc.motion[cur]) {
+                const uint32_t bw = levelWidth(sc, m.level) / 8;
+                const uint32_t bh = levelHeight(sc, m.level) / 8;
+                const float params[16] = {static_cast<float>(m.pass),
+                                          static_cast<float>(kSearchRadius),
+                                          kSmoothness,
+                                          static_cast<float>(1 << (kLevels - 1 - m.level)),
+                                          useGame ? static_cast<float>(gv.kind) : 0.0f,
+                                          gv.bias,
+                                          gv.scale[0],
+                                          gv.scale[1],
+                                          gv.flipped ? 1.0f : 0.0f,
+                                          static_cast<float>(2 << m.level),
+                                          static_cast<float>(1 << std::max(m.level - kFinest, 0))};
+                vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.motionPipe, 0, 1,
+                                         &m.set, 0, nullptr);
+                vk.CmdPushConstants(cb, d.motionPipe, VK_SHADER_STAGE_ALL, 0, 64, params);
+                if (m.pass == kGlobal) {
+                    vk.CmdDispatch(cb, 1, 1, 1);
+                } else {
+                    vk.CmdDispatch(cb, bw, bh, 1);  // a workgroup per block
+                }
+                memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_ACCESS_SHADER_READ_BIT);
+                if (timed) {
+                    vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer,
+                                         base + kPassTimestamps + capture->timedPasses++);
+                }
             }
         }
         // The per-pixel field the output pass warps by: the game's velocity where it matches
@@ -4709,7 +4801,9 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
         const VkImageLayout depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         const bool dtInPlace = dt != nullptr && readOnlyDepth(dt->layout);
         const VkDescriptorSet set = gv.denseSets[&frame - sc.frames];
-        const Binding fieldIn = {sc.field[kFinest][0].view, VK_IMAGE_LAYOUT_GENERAL, d.linear};
+        const Binding fieldIn =
+                useHwOf ? Binding{sc.ofRefined[cur].view, VK_IMAGE_LAYOUT_GENERAL, d.linear}
+                        : Binding{sc.field[kFinest][0].view, VK_IMAGE_LAYOUT_GENERAL, d.linear};
         writeImages(d, set,
                     {dense ? Binding{gv.lastView, read, d.linear} : fieldIn, fieldIn,
                      Binding{sc.luma[cur][0].view, read, d.linear},
@@ -4733,7 +4827,7 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                                   gv.scale[0],
                                   gv.scale[1],
                                   gv.flipped ? 1.0f : 0.0f,
-                                  kFieldScale,
+                                  useHwOf ? 1.0f : kFieldScale,
                                   static_cast<float>(lw),
                                   static_cast<float>(lh),
                                   static_cast<float>(sc.alignedWidth) / sc.extent.width,
@@ -4804,69 +4898,6 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
     vk.EndCommandBuffer(cb);
 }
 
-// AFME writes the frame at phase t into its output, read by the output pass that follows. Later
-// generated frames of the same real frame read that output again.
-void recordAfme(Device& d, Swapchain& sc, VkCommandBuffer cb, Mode mode, float t) {
-    if (!sc.afme.fresh) {
-        imageBarrier(d.vk, cb, sc.afme.output.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_SHADER_READ_BIT);
-        return;
-    }
-    sc.afme.fresh = false;
-    // AFME counts phase from the current frame; interpolation reaches back toward the previous.
-    const float scale =
-            std::clamp(mode == Mode::kInterpolate ? t - 1.0f : t, -0.99f, 0.99f);
-    if (scale != sc.afme.scale) {
-        afme::InitInfo info = {sc.extent.width, sc.extent.height, sc.extent.width,
-                               sc.extent.height, afme::kFlags, scale};
-        if (d.afme->update(sc.afme.engine, &info)) sc.afme.scale = scale;
-    }
-    afme::FEInfo in = {};
-    // On the game's 3D before its HUD when both frames have it, so the HUD is neither moved nor
-    // smeared.
-    sc.afme.composing = sc.afme.hasSharp[sc.current] && sc.afme.hasSharp[1 - sc.current];
-    const Image* source = sc.afme.composing ? sc.afme.sharp : sc.color;
-    in.src1Color = source[1 - sc.current].view;
-    in.src2Color = source[sc.current].view;
-    in.src1Depth = sc.afme.depth[1 - sc.current].view;
-    in.src2Depth = sc.afme.depth[sc.current].view;
-    in.src1Motion = sc.afme.motion[0].view;
-    in.src2Motion = sc.afme.motion[1].view;
-    in.output = sc.afme.output.view;
-    for (int i = 0; i < 4; i++) in.matrix[i * 5] = 1.0f;
-    const GBufferOutput& g = sc.gbuffer.last();
-    if (sc.gbuffer.feedsAfme() && g.reprojectValid && g.camera >= kGBufferTrusted &&
-        sc.afme.depthFed[0] && sc.afme.depthFed[1]) {
-        if (!sc.gbuffer.inverse() || !Invert4x4(g.reproject, in.matrix)) {
-            std::copy(g.reproject, g.reproject + 16, in.matrix);
-        }
-        in.jitter[0] = g.jitter[0];
-        in.jitter[1] = g.jitter[1];
-        in.jitter[2] = g.previousJitter[0];
-        in.jitter[3] = g.previousJitter[1];
-    }
-    in.cmd = cb;
-    const int slot = static_cast<int>(sc.afme.calls % kAfmeSlots);
-    if (sc.afme.pending[slot]) {
-        d.vk.WaitForFences(d.device, 1, &sc.afme.done[slot], VK_TRUE, kFenceTimeoutNs);
-        d.vk.ResetFences(d.device, 1, &sc.afme.done[slot]);
-        sc.afme.pending[slot] = false;
-    }
-    if (d.afme->estimate(sc.afme.engine, &in)) {
-        sc.afme.calls++;
-        sc.afme.signal = slot;
-    } else {
-        ALOGW("luwes: AFME estimate failed at phase %.2f", scale);
-    }
-    imageBarrier(d.vk, cb, sc.afme.output.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-}
-
 // The dense field moved to phase t (splat.comp) into sc.velocity.phase, or copied there when it
 // does not hold the game's vectors.
 void recordSplat(Device& d, Swapchain& sc, VkCommandBuffer cb, Mode mode, float t, bool splat) {
@@ -4886,9 +4917,14 @@ void recordSplat(Device& d, Swapchain& sc, VkCommandBuffer cb, Mode mode, float 
                                   mode == Mode::kInterpolate ? 1.0f : 0.0f, splat ? 1.0f : 0.0f};
         vk.CmdPushConstants(cb, d.splatPipe, VK_SHADER_STAGE_ALL, 0, 64, params);
         vk.CmdDispatch(cb, gx, gy, 1);
+        const VkPipelineStageFlags dstStage = pass < 2
+                ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        const VkAccessFlags dstAccess = pass < 2
+                ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+                : VK_ACCESS_SHADER_READ_BIT;
         memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                      dstStage, dstAccess);
     }
 }
 
@@ -4907,26 +4943,25 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    // With AFME the pass reproduces AFME's frame; otherwise it warps the held pair itself.
-    const bool viaAfme = generated && sc.afme.active;
-    if (viaAfme) recordAfme(d, sc, cb, mode, t);
     // The HUD layer over the game's 3D, or over what AFME generated from it. Luwes's own motion
     // warps both frames' 3D and lays this frame's HUD over it; held frames that carry the layer
     // are warped only while one of the two has no 3D of its own (Kelir's stage B then goes under
     // the layer).
-    const bool layered = sc.afme.hasSharp[sc.current] &&
-            (!generated || (viaAfme && sc.afme.composing));
-    const bool sceneWarp = generated && !viaAfme && sc.afme.hasSharp[sc.current] &&
+    const bool sceneWarp = generated && sc.afme.hasSharp[sc.current] &&
             sc.afme.hasSharp[1 - sc.current] && sc.afme.sceneWarp[sc.current] != VK_NULL_HANDLE;
-    const bool carried = !layered && !viaAfme && !sceneWarp && sc.afme.hasSharp[sc.current] &&
-            finish != VK_NULL_HANDLE && kelir::Unpack(f.kelir.signatureB).screen[0] >= 0;
-    const VkDescriptorSet set = layered ? (generated ? sc.afme.upCompose[sc.current]
-                                                     : sc.afme.upReal[sc.current])
-            : viaAfme                   ? sc.afme.set
+    // Never fall back to warping the HUD-bearing swapchain on a single recovery frame when the
+    // current frame already has a separated 3D + HUD layer; compose it cleanly instead.
+    const bool layered = sc.afme.hasSharp[sc.current] && (!generated || !sceneWarp);
+    // Never warp against a stale sc.color[1 - cur] (when recordHeld was skipped while sharp was
+    // active) or mix HUD-bearing sc.color[cur] with HUD-free luma[1 - cur] on a 1-frame drop.
+    const bool copyCurrent = !layered && !sceneWarp &&
+            (!generated || !sc.hasHeld[1 - sc.current] || sc.afme.hasSharp[1 - sc.current]);
+    const bool carried = false;
+    const VkDescriptorSet set = layered ? sc.afme.upReal[sc.current]
             : sceneWarp                 ? sc.afme.sceneWarp[sc.current]
                                         : sc.outputSet[sc.current];
     // Luwes's own warp reads the dense field at this frame's phase.
-    const bool ownWarp = generated && !viaAfme && !layered;
+    const bool ownWarp = generated && !layered && !copyCurrent;
     const bool atPhase = ownWarp && sc.velocity.denseGame;
     if (ownWarp) recordSplat(d, sc, cb, mode, t, atPhase);
     const bool timed = capture != nullptr && capture->timed;
@@ -4940,7 +4975,9 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
             static_cast<float>(sc.alignedWidth),
             static_cast<float>(sc.alignedHeight),
             t,
-            layered ? static_cast<float>(kComposeLayer) : static_cast<float>(mode),
+            layered       ? static_cast<float>(kComposeLayer)
+            : copyCurrent ? static_cast<float>(kCopyCurrent)
+                          : static_cast<float>(mode),
             1.0f,  // the dense field is in frame pixels
             0.0f,
             carried ? 1.0f : 0.0f,
@@ -4948,6 +4985,7 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
             sceneWarp ? 1.0f : 0.0f,
             1.0f,  // the dense field
             atPhase ? 1.0f : 0.0f,
+            (sc.hwOpticalFlow && !Engine::get().config().luwes.ownEngine) ? 1.0f : 0.0f,
     };
     if (finish == VK_NULL_HANDLE) {
         fullscreen(vk, cb, out.pass, sc.targets[index], sc.extent.width, sc.extent.height,
@@ -4978,14 +5016,6 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
         vk.CmdDraw(cb, 3, 1, 0, 0);
         vk.CmdEndRenderPass(cb);
     }
-    if (viaAfme) {
-        // AFME renders its next frame into the output as an attachment again.
-        imageBarrier(vk, cb, sc.afme.output.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    }
     if (timed) {
         vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer, at + 1);
         capture->timedOutputs = k + 1;
@@ -5009,16 +5039,6 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
     vk.EndCommandBuffer(cb);
 }
 
-// After an output's submission: fences the AFME slot it used, so the slot's next estimate can
-// tell when this one left the GPU.
-void fenceAfme(Device& d, Swapchain& sc, VkQueue queue, bool submitted) {
-    const int slot = sc.afme.signal;
-    sc.afme.signal = -1;
-    if (slot < 0 || !submitted) return;
-    sc.afme.pending[slot] =
-            d.vk.QueueSubmit(queue, 0, nullptr, sc.afme.done[slot]) == VK_SUCCESS;
-}
-
 VkResult submit(const Fns& vk, VkQueue queue, VkCommandBuffer cb, uint32_t waits,
                 const VkSemaphore* wait, const VkPipelineStageFlags* stages, VkSemaphore signal) {
     VkSubmitInfo info = {};
@@ -5039,10 +5059,11 @@ void report(Swapchain& sc, const LuwesSettings& luwes, LuwesState state, int gen
     st.state = state;
     st.reason = state == LuwesState::kDeclined ? sc.declined : LuwesReason::kNone;
     st.api = Api::kVulkan;
+    const bool hwOf = sc.hwOpticalFlow && !luwes.ownEngine;
+    st.hwOpticalFlow = hwOf;
     st.source = !sc.device->usable ? MotionSource::kNone
-            : sc.afme.active       ? MotionSource::kAfme
-                                   : MotionSource::kBlockSearch;
-    st.scene = sc.afme.active && sc.afme.composing;
+                                   : (hwOf ? MotionSource::kAfme : MotionSource::kBlockSearch);
+    st.scene = sc.afme.hasSharp[sc.current] && sc.afme.hasSharp[1 - sc.current];
     st.width = static_cast<uint16_t>(sc.extent.width);
     st.height = static_cast<uint16_t>(sc.extent.height);
     st.multiplier = static_cast<uint8_t>(luwes.multiplier);
@@ -5145,15 +5166,7 @@ VkResult createDevice(const framefx_vk_instance* in, VkPhysicalDevice physical,
                       const VkDeviceCreateInfo* info, const VkAllocationCallbacks* allocator,
                       VkDevice* device) {
     Engine::get().attach();
-    // AFME needs optical flow on the device; a driver that refuses it gets the game's request.
-    afme::DeviceInfo extended;
-    const bool wantAfme = afme::Load() != nullptr && afme::Extend(*in, physical, *info, &extended);
-    VkResult result = in->create_device(physical, wantAfme ? &extended.info : info, allocator, device);
-    bool withAfme = wantAfme && result == VK_SUCCESS;
-    if (wantAfme && result != VK_SUCCESS) {
-        ALOGW("luwes: device with AFME's needs refused (%d); without AFME", result);
-        result = in->create_device(physical, info, allocator, device);
-    }
+    VkResult result = in->create_device(physical, info, allocator, device);
     if (result != VK_SUCCESS) return result;
 
     auto d = std::make_shared<Device>();
@@ -5164,14 +5177,37 @@ VkResult createDevice(const framefx_vk_instance* in, VkPhysicalDevice physical,
     memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
     if (in->get_memory_properties2 != nullptr) in->get_memory_properties2(physical, &memory);
     d->memory = memory.memoryProperties;
+    bool hasOpticalFlowExt = false;
+    bool hasSubgroupCtrlExt = false;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+        const char* ext = info->ppEnabledExtensionNames[i];
+        if (ext == nullptr) continue;
+        if (std::strcmp(ext, VK_NV_OPTICAL_FLOW_EXTENSION_NAME) == 0) hasOpticalFlowExt = true;
+        if (std::strcmp(ext, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0) {
+            hasSubgroupCtrlExt = true;
+        }
+    }
     // motion.comp runs a block as one subgroup of at least 64 lanes.
     bool subgroups = false;
+    VkPhysicalDeviceOpticalFlowPropertiesNV ofProps = {};
+    ofProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_PROPERTIES_NV;
+    VkPhysicalDeviceSubgroupSizeControlProperties subCtrlProps = {};
+    subCtrlProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     if (in->get_properties2 != nullptr) {
         VkPhysicalDeviceSubgroupProperties subgroup = {};
         subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        void* tail = &subgroup;
+        if (hasOpticalFlowExt) {
+            ofProps.pNext = tail;
+            tail = &ofProps;
+        }
+        if (hasSubgroupCtrlExt) {
+            subCtrlProps.pNext = tail;
+            tail = &subCtrlProps;
+        }
         VkPhysicalDeviceProperties2 props = {};
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props.pNext = &subgroup;
+        props.pNext = tail;
         in->get_properties2(physical, &props);
         if (props.properties.limits.timestampComputeAndGraphics) {
             d->timestampPeriod = props.properties.limits.timestampPeriod;
@@ -5183,6 +5219,11 @@ VkResult createDevice(const framefx_vk_instance* in, VkPhysicalDevice physical,
                 subgroup.subgroupSize >= 64 &&
                 (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
                 (subgroup.supportedOperations & kOps) == kOps;
+        if (hasSubgroupCtrlExt &&
+            subCtrlProps.minSubgroupSize <= 64 && subCtrlProps.maxSubgroupSize >= 64 &&
+            (subCtrlProps.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
+            d->subgroupControl = true;
+        }
         if (!subgroups) {
             ALOGI("luwes: no 64-lane compute subgroups (size %u), frame generation off",
                   subgroup.subgroupSize);
@@ -5191,7 +5232,31 @@ VkResult createDevice(const framefx_vk_instance* in, VkPhysicalDevice physical,
     d->usable = subgroups && in->get_memory_properties2 != nullptr &&
             in->get_format_properties2 != nullptr &&
             d->vk.load(*device, in->get_device_proc_addr);
-    if (withAfme && d->usable) d->afme = afme::Load();
+    if (d->usable && hasOpticalFlowExt && ofProps.supportedOutputGridSizes != 0 &&
+        ofProps.maxWidth > 0 && ofProps.maxHeight > 0) {
+        d->CreateOpticalFlowSessionNV = reinterpret_cast<PFN_vkCreateOpticalFlowSessionNV>(
+                in->get_device_proc_addr(*device, "vkCreateOpticalFlowSessionNV"));
+        d->DestroyOpticalFlowSessionNV = reinterpret_cast<PFN_vkDestroyOpticalFlowSessionNV>(
+                in->get_device_proc_addr(*device, "vkDestroyOpticalFlowSessionNV"));
+        d->BindOpticalFlowSessionImageNV = reinterpret_cast<PFN_vkBindOpticalFlowSessionImageNV>(
+                in->get_device_proc_addr(*device, "vkBindOpticalFlowSessionImageNV"));
+        d->CmdOpticalFlowExecuteNV = reinterpret_cast<PFN_vkCmdOpticalFlowExecuteNV>(
+                in->get_device_proc_addr(*device, "vkCmdOpticalFlowExecuteNV"));
+        if (d->CreateOpticalFlowSessionNV != nullptr &&
+            d->DestroyOpticalFlowSessionNV != nullptr &&
+            d->BindOpticalFlowSessionImageNV != nullptr &&
+            d->CmdOpticalFlowExecuteNV != nullptr) {
+            d->opticalFlow = true;
+            d->ofMinWidth = ofProps.minWidth;
+            d->ofMinHeight = ofProps.minHeight;
+            d->ofMaxWidth = ofProps.maxWidth;
+            d->ofMaxHeight = ofProps.maxHeight;
+            d->ofGridMask = ofProps.supportedOutputGridSizes;
+            ALOGI("luwes: VK_NV_optical_flow ready (%ux%u..%ux%u, grids=0x%x, wave64=%d)",
+                  d->ofMinWidth, d->ofMinHeight, d->ofMaxWidth, d->ofMaxHeight,
+                  d->ofGridMask, d->subgroupControl ? 1 : 0);
+        }
+    }
     std::lock_guard lock(gLock);
     gDevices[*device] = std::move(d);
     return result;
@@ -5844,9 +5909,17 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     }
     if (!sc.running) {
         if (!solo) {
-            ALOGI("%s: luwes running on Vulkan %ux%u, %dx %s", engine.package().c_str(),
-                  sc.extent.width, sc.extent.height, luwes.multiplier,
-                  luwes.mode == Mode::kInterpolate ? "interpolate" : "extrapolate");
+            const char* mname = luwes.mode == Mode::kInterpolate ? "interpolate"
+                    : luwes.mode == Mode::kDynamic               ? "dynamic"
+                                                                 : "extrapolate";
+            if (luwes.pacing == PacingMode::kTargetFps) {
+                ALOGI("%s: luwes running on Vulkan %ux%u, target %d fps%s %s",
+                      engine.package().c_str(), sc.extent.width, sc.extent.height,
+                      luwes.targetFps, luwes.capReal ? " (capped)" : "", mname);
+            } else {
+                ALOGI("%s: luwes running on Vulkan %ux%u, %dx %s", engine.package().c_str(),
+                      sc.extent.width, sc.extent.height, luwes.multiplier, mname);
+            }
         }
         setRunning(sc, true);
     }
@@ -5907,18 +5980,19 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     }
     const kelir::vulkan::Stage* stage = f.kelirOn ? &f.kelir : nullptr;
     // The real frame's own phase: where the output pass reproduces it exactly.
-    const float realPhase = luwes.mode == Mode::kInterpolate ? 1.0f : 0.0f;
+    const float realPhase = dec.activeMode == Mode::kInterpolate ? 1.0f : 0.0f;
     // Across a scene cut there is no motion between the two frames: generated frames repeat the
     // real one instead of smearing one scene into the next.
     lapis::EngineSignals signals;
-    // Only a changed frame structure or the 3D scene leaving or coming back: camera jumps read
-    // from constants also fire on a lost or swapped matrix slot, which is not a cut.
-    constexpr uint32_t kStructuralCut = 1u << 3 | 1u << 4 | 1u << 5;
+    // Only true 3D scene transitions (menus, loading screens, videos): dynamic pass-count
+    // fluctuations (1 << 3) and matrix-slot swaps are not scene cuts.
+    constexpr uint32_t kStructuralCut = 1u << 4 | 1u << 5;
     const bool cut = tapped && lapis::signals(sc.handle, &signals) && signals.cut != 0 &&
             (signals.cutReasons & kStructuralCut) != 0;
     if (cut) {
         sc.velocity.cuts++;
         sc.velocity.cutReasons |= signals.cutReasons;
+        sc.target.notifyCut();
     }
     if (now - sc.velocity.reportedAt > 5'000'000'000 && (sc.velocity.fits > 0 || sc.velocity.cuts > 0)) {
         const auto& v = sc.velocity;
@@ -5933,13 +6007,9 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     }
 
     const VkSemaphore copied = sc.copied[outIndex];
-    // With AFME the motion search is its own: the analysis only holds the frame.
-    // debug.framefx.luwes_engine=own forces the block search where AFME would run, for A/B runs.
-    static const bool forceOwn = android::base::GetProperty("debug.framefx.luwes_engine", "") == "own";
-    sc.afme.active = !solo && sc.afme.engine != nullptr && !luwes.ownEngine && !forceOwn;
-    const bool reads = tapped && layer && (sc.afme.active || wanted);
+    const bool reads = tapped && layer && ((!solo && luwes.hudProtection) || wanted);
     const kelir::Plan* plan = config.kelir.get();
-    recordAnalysis(d, sc, f.analysis, appIndex, dec.generate && !sc.afme.active, !solo,
+    recordAnalysis(d, sc, f.analysis, appIndex, dec.generate, !solo,
                    config.upscale.on(), f, capture, stage, reads ? &taps : nullptr, plan,
                    tapped ? &taps : nullptr);
     if (reads) {
@@ -5973,7 +6043,7 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     if (solo) {
         order[0].own = true;  // the game's frame, at once: nothing is paced
     } else {
-        count = pacer.schedule(Now(), dec.plan, luwes.mode, dec.generate, sc.refreshNs, order);
+        count = pacer.schedule(Now(), dec.plan, dec.activeMode, dec.generate, sc.refreshNs, order);
     }
     VkResult result = VK_SUCCESS;
     int presents = 0;
@@ -5989,17 +6059,17 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
             // for the analysis to have copied it. With Kelir it is always drawn over: the held
             // frame at its own phase, finished. With its scene upscaled, its HUD over that.
             VkSemaphore ready = copied;
-            const bool draws = (p.generated || finish != VK_NULL_HANDLE ||
-                                sc.afme.hasSharp[sc.current] || resized) &&
+            const bool draws = (p.generated || finish != VK_NULL_HANDLE || sc.hideHud ||
+                                (sc.afme.hasSharp[sc.current] && sc.afme.sgsr[sc.current]) ||
+                                resized) &&
                     generating;
             if (draws) {
                 // Timestamps and readbacks are per generated frame.
-                recordOutput(d, sc, *out, f.outputs[i], outIndex, luwes.mode,
-                             p.generated && !cut ? p.phase : realPhase, p.generated,
+                recordOutput(d, sc, *out, f.outputs[i], outIndex, dec.activeMode,
+                             p.generated && !cut ? p.phase : realPhase, p.generated && !cut,
                              p.generated ? capture : nullptr, generated, f, finish);
                 const bool submitted = submit(d.vk, queue, f.outputs[i], 1, &copied, &copiedStage,
                                               sc.drawn[outIndex]) == VK_SUCCESS;
-                fenceAfme(d, sc, queue, submitted);
                 if (submitted) {
                     ready = sc.drawn[outIndex];
                     if (p.generated) generated++;
@@ -6028,12 +6098,11 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
             generating = false;
             continue;
         }
-        recordOutput(d, sc, *out, f.outputs[i], index, luwes.mode, cut ? realPhase : p.phase,
-                     true, capture,
+        recordOutput(d, sc, *out, f.outputs[i], index, dec.activeMode, cut ? realPhase : p.phase,
+                     !cut, capture,
                      generated, f, finish);
         const bool submitted = submit(d.vk, queue, f.outputs[i], 1, &f.acquired[i], &drawStage,
                                       sc.drawn[index]) == VK_SUCCESS;
-        fenceAfme(d, sc, queue, submitted);
         if (!submitted) {
             // The acquire semaphore stays signalled: this swapchain's frames cannot be reused.
             sc.declined = LuwesReason::kResources;
@@ -6096,8 +6165,7 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
         sc.captureLeft--;
     }
     if (sc.meter.frame(now, presents) && !solo) {
-        report(sc, luwes, LuwesState::kRunning, dec.generate ? dec.plan.multiplier - 1 : 0,
-               dec.plan.paced);
+        report(sc, luwes, LuwesState::kRunning, generated, dec.plan.paced);
     }
     return result;
 }

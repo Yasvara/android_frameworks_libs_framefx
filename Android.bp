@@ -73,29 +73,66 @@ genrule {
 // Lapis's classifier and tracker (C ABI in lapis/rust/src/ffi.rs, bridged by lapis/classifier.cpp).
 rust_ffi_static {
     name: "liblapis_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "lapis",
     host_supported: true,
     srcs: ["lapis/rust/src/lib.rs"],
-    edition: "2021",
 }
 
 // Kelir's logic: kinds, section codec, colour band and LUT bake, plans, controller (C ABI in
 // kelir/rust/src/ffi.rs, called by the kelir/*.cpp shims).
 rust_ffi_static {
+    name: "libframefx_video_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "framefx_video_rs",
+    srcs: ["video/rust/src/lib.rs"],
+    edition: "2021",
+    host_supported: true,
+    vendor_available: false,
+}
+
+rust_test_host {
+    name: "framefx_video_rs_test",
+    crate_name: "framefx_video_rs_test",
+    srcs: ["video/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+// Clean-room AFME core (matrix NEON, OFE session governor, params, unified cut NEON; 0 SVE/SVE2).
+rust_ffi_static {
+    name: "libframefx_afme_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "framefx_afme_rs",
+    srcs: ["luwes/afme_rs/src/lib.rs"],
+    edition: "2021",
+    host_supported: true,
+    vendor_available: false,
+}
+
+rust_test_host {
+    name: "framefx_afme_rs_test",
+    crate_name: "framefx_afme_rs_test",
+    srcs: ["luwes/afme_rs/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+rust_ffi_static {
     name: "libkelir_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "kelir",
     host_supported: true,
     srcs: ["kelir/rust/src/lib.rs"],
-    edition: "2021",
 }
 
 // A game's own sound calls into its engine, recorded for Hentak (C ABI in sounds/rust/src/lib.rs).
 rust_ffi_static {
     name: "libframefx_sounds_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "framefx_sounds",
     host_supported: true,
     srcs: ["sounds/rust/src/lib.rs"],
-    edition: "2021",
     rustlibs: ["liblibc"],
 }
 
@@ -129,7 +166,10 @@ rust_test_host {
 // API, tested on the host.
 cc_library_static {
     name: "libframefx_control",
-    defaults: ["framefx_defaults"],
+    defaults: [
+        "framefx_defaults",
+        "yasvara_hw_cc_defaults",
+    ],
     host_supported: true,
     srcs: [
         "kelir/colour.cpp",
@@ -140,7 +180,6 @@ cc_library_static {
         "kelir/section.cpp",
         "kelir/shaders.cpp",
         "lapis/classifier.cpp",
-        "lapis/hud.cpp",
         "lapis/projection.cpp",
         "lapis/signals.cpp",
         "luwes/gbuffer.cpp",
@@ -158,6 +197,8 @@ cc_library_static {
     whole_static_libs: [
         "libkelir_rs",
         "liblapis_rs",
+        "libframefx_video_rs",
+        "libframefx_afme_rs",
     ],
     export_include_dirs: ["."],
     export_header_lib_headers: ["libframefx_headers"],
@@ -166,13 +207,14 @@ cc_library_static {
 // The engine, apart from the library that ships it, so the device test drives the same code.
 cc_library_static {
     name: "libframefx_engine",
-    defaults: ["framefx_defaults"],
+    defaults: [
+        "framefx_defaults",
+        "yasvara_hw_cc_defaults",
+    ],
     srcs: [
         "kelir/gles.cpp",
         "kelir/vulkan.cpp",
-        "lapis/hud_probe.cpp",
         "lapis/recorder.cpp",
-        "luwes/afme.cpp",
         "luwes/capture.cpp",
         "luwes/gles.cpp",
         "luwes/shaders.cpp",
@@ -188,7 +230,6 @@ cc_library_static {
         "src/shading.cpp",
         "src/survey.cpp",
         "src/vulkan.cpp",
-        "video/afme_engine.cpp",
         "video/gpu.cpp",
         "video/motion.cpp",
         "video/proxy.cpp",
@@ -221,7 +262,10 @@ cc_library_static {
 // Only the graphics loaders of an armed process load it, by name.
 cc_library_shared {
     name: "libframefx",
-    defaults: ["framefx_defaults"],
+    defaults: [
+        "framefx_defaults",
+        "yasvara_hw_cc_defaults",
+    ],
     system_ext_specific: true,
     required: ["lepasd"],
     whole_static_libs: [
@@ -306,7 +350,6 @@ cc_test_host {
     defaults: ["framefx_defaults"],
     srcs: [
         "tests/host/lapis_classifier_test.cpp",
-        "tests/host/lapis_hud_test.cpp",
         "tests/host/lapis_projection_test.cpp",
         "tests/host/lapis_signals_test.cpp",
     ],
@@ -378,13 +421,13 @@ cc_binary {
 // Lepas: finds an armed game's fps cap from outside the game and holds it at the panel's rate.
 rust_binary {
     name: "lepasd",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "lepasd",
     crate_root: "lepas/src/main.rs",
     srcs: [
         "lepas/src/core.rs",
         "lepas/src/main.rs",
     ],
-    edition: "2021",
     init_rc: ["lepas/lepasd.rc"],
     shared_libs: ["liblog"],
     prefer_rlib: true,
@@ -406,10 +449,10 @@ rust_test_host {
 // Not wired into the engine yet; the shipping path is luwes/*.cpp.
 rust_library {
     name: "libluwes_fg",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "luwes_fg",
     host_supported: true,
     srcs: ["luwes/rust/src/lib.rs"],
-    edition: "2021",
 }
 
 // The port against the Python reference's outputs (lab/luwes/framefx_golden/dump.py --small).

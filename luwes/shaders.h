@@ -36,6 +36,7 @@ extern const char* const kYcbcrFrag;
 extern const char* const kHintFrag;
 extern const char* const kDenseFrag;
 extern const char* const kSplatComp;
+extern const char* const kOfRefineComp;
 
 struct Spirv {
     const uint32_t* code;
@@ -65,5 +66,6 @@ extern const Spirv kYcbcrFragSpirv;
 extern const Spirv kHintFragSpirv;
 extern const Spirv kDenseFragSpirv;
 extern const Spirv kSplatCompSpirv;
+extern const Spirv kOfRefineCompSpirv;
 
 }  // namespace framefx::luwes::shaders

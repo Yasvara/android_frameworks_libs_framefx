@@ -23,8 +23,8 @@ constexpr float kKeepRatio = 0.94f;
 
 // Lead bounds past the compositor's latency, in half refreshes, and its starting point.
 constexpr int64_t kMinLeadHalves = 1;
-constexpr int64_t kMaxLeadHalves = 8;
-constexpr int64_t kStartLeadHalves = 4;
+constexpr int64_t kMaxLeadHalves = 4;
+constexpr int64_t kStartLeadHalves = 2;
 
 // Unpaced, each interval moves the timeline this fraction of the way to its target.
 constexpr int64_t kLockDivisor = 8;
@@ -72,7 +72,7 @@ int64_t Pacer::refreshAfter(int64_t t, int64_t refresh) const {
     return grid_ - floorDiv(grid_ - t, refresh) * refresh;
 }
 
-Pacer::Plan Pacer::begin(int64_t now, int multiplier, int64_t refreshNs) {
+Pacer::Plan Pacer::begin(int64_t now, const Request& req, int64_t refreshNs) {
     observe(now);
     if (resumed_ > 0 && now > resumed_) {
         const int64_t work = now - resumed_;
@@ -81,24 +81,86 @@ Pacer::Plan Pacer::begin(int64_t now, int multiplier, int64_t refreshNs) {
     resumed_ = 0;
     const double hz = 1e9 / static_cast<double>(clampRefresh(refreshNs));
     Plan plan;
-    plan.multiplier = EffectiveMultiplier(multiplier, hz);
-    if (plan.multiplier <= 1) {
+    plan.pacing = req.pacing;
+
+    if (req.pacing == PacingMode::kMultiplier) {
+        // Pure frame insertion: never force a base-FPS cap or throttle the game.
+        plan.multiplier = std::clamp(req.multiplier, 1, kMaxMultiplier);
         paced_ = false;
         qualify_ = miss_ = 0;
+        plan.paced = false;
         return plan;
     }
-    const double base = hz / plan.multiplier;
+
+    // Target FPS mode: adapt multiplier to hit min(targetFps, panelHz).
+    const double effectiveTarget =
+            std::min(static_cast<double>(std::clamp(req.targetFps, kMinTargetFps, kMaxTargetFps)),
+                     hz);
+    plan.targetFps = static_cast<int>(effectiveTarget + 0.5);
     const double realFps = intervalMs_ > 0.0f ? 1000.0 / intervalMs_ : 0.0;
-    const bool holds = realFps >= base * static_cast<double>(paced_ ? kKeepRatio : kReachRatio);
-    if (holds) {
-        miss_ = 0;
-        if (++qualify_ >= kEngage) paced_ = true;
-    } else {
-        qualify_ = 0;
-        if (++miss_ >= kRelease) paced_ = false;
+
+    if (req.capReal) {
+        // Power-saving cap: only hold real FPS at effectiveTarget / 2 when the game can
+        // comfortably sustain it. Never throttle a sub-base game (e.g. 50 FPS on 120 Hz) down to
+        // effectiveTarget / 3 (40 FPS). Use unthrottled work time when paced to avoid the
+        // post-sleep hysteresis trap.
+        const double workFps = work_ > 0 ? 1e9 / static_cast<double>(work_) : 0.0;
+        const double capableFps = paced_ && workFps > 0.0 ? std::max(realFps, workFps) : realFps;
+        const double base2 = effectiveTarget / 2.0;
+        if (base2 >= kMinBaseFps - 1e-6 && capableFps > 0.0) {
+            const bool holds =
+                    capableFps >= base2 * static_cast<double>(paced_ ? kKeepRatio : kReachRatio);
+            if (holds) {
+                miss_ = 0;
+                if (++qualify_ >= kEngage) paced_ = true;
+            } else {
+                qualify_ = 0;
+                if (++miss_ >= kRelease) paced_ = false;
+            }
+            if (paced_) {
+                plan.multiplier = 2;
+                plan.paced = true;
+                return plan;
+            }
+        } else {
+            paced_ = false;
+            qualify_ = miss_ = 0;
+        }
+        // Game cannot hold effectiveTarget / 2: run uncapped so real FPS is never degraded.
+        plan.paced = false;
+        if (realFps <= 0.0) {
+            plan.multiplier = 2;
+        } else if (realFps >= effectiveTarget * static_cast<double>(kReachRatio)) {
+            plan.multiplier = 1;
+        } else {
+            const int needed = static_cast<int>((effectiveTarget + realFps - 1e-3) / realFps);
+            plan.multiplier = std::clamp(needed, 2, kMaxMultiplier);
+        }
+        return plan;
     }
-    plan.paced = paced_;
+
+    // Uncapped Target FPS: never throttle the game; insert only enough frames to reach target.
+    paced_ = false;
+    qualify_ = miss_ = 0;
+    plan.paced = false;
+    if (realFps <= 0.0) {
+        plan.multiplier = 2;
+        return plan;
+    }
+    if (realFps >= effectiveTarget * static_cast<double>(kReachRatio)) {
+        plan.multiplier = 1;
+        return plan;
+    }
+    const int needed = static_cast<int>((effectiveTarget + realFps - 1e-3) / realFps);
+    plan.multiplier = std::clamp(needed, 2, kMaxMultiplier);
     return plan;
+}
+
+Pacer::Plan Pacer::begin(int64_t now, int multiplier, int64_t refreshNs) {
+    Request req;
+    req.multiplier = multiplier;
+    req.pacing = PacingMode::kMultiplier;
+    return begin(now, req, refreshNs);
 }
 
 void Pacer::pass(int64_t now) {
@@ -116,10 +178,15 @@ int Pacer::schedule(int64_t now, const Plan& plan, Mode mode, bool generate, int
                        compositor_ + kMaxLeadHalves * half);
     if (grid_ <= 0) grid_ = now;  // stands in until the display reports a refresh
     const bool interpolate = mode == Mode::kInterpolate;
-    // Paced, the window is exactly the base's interval, the limiter's; otherwise the game's own.
+    // Paced, the window is the target base's interval, the limiter's; otherwise the game's own.
+    const int64_t targetRefresh =
+            (plan.pacing == PacingMode::kTargetFps && plan.targetFps > 0)
+                    ? std::max<int64_t>(refresh, static_cast<int64_t>(1e9 / plan.targetFps + 0.5))
+                    : refresh;
     const int64_t interval = intervalMs_ > 0.0f ? static_cast<int64_t>(intervalMs_ * 1e6f)
-                                                : plan.multiplier * refresh;
-    const int64_t window = plan.paced ? plan.multiplier * refresh : std::max<int64_t>(interval, 1);
+                                                : plan.multiplier * targetRefresh;
+    const int64_t window =
+            plan.paced ? plan.multiplier * targetRefresh : std::max<int64_t>(interval, 1);
 
     // The first refresh a present queued now still makes, and the lowest anchor whose window
     // takes no earlier one: interpolating, the window opens after its anchor, extrapolating at it.
@@ -161,6 +228,16 @@ int Pacer::schedule(int64_t now, const Plan& plan, Mode mode, bool generate, int
         if (interpolate) first += (count - 1) * refresh;
         count = 1;
     }
+    if (generate && plan.pacing == PacingMode::kMultiplier && plan.multiplier >= 1) {
+        // Pure Multiplier mode: respect exact requested multiplier cap. Do not floor-truncate
+        // interval/refresh (e.g. 50 FPS on 90 Hz = 1.80 -> 1 would disable all frame generation);
+        // the refresh grid and room bounds already prevent exceeding panel refresh capacity.
+        const int cap = plan.multiplier;
+        if (count > cap) {
+            if (interpolate) first += (count - cap) * refresh;
+            count = cap;
+        }
+    }
     // Every present holds its buffer until the next one is latched, a compositor latency before
     // that one's refresh. The window takes only buffers free now, so queueing never blocks the
     // game; a refresh it leaves out shows the previous present again.
@@ -183,7 +260,9 @@ int Pacer::schedule(int64_t now, const Plan& plan, Mode mode, bool generate, int
         Present& p = out[i];
         p.desired = at - half;
         p.own = i == own;
-        const bool real = interpolate ? content >= window - snap : content <= snap;
+        // In extrapolate mode, the game's own frame is always presented unmodified (zero warp
+        // cost and native sharpness); subsequent slots extrapolate forward from it.
+        const bool real = interpolate ? content >= window - snap : p.own;
         p.generated = generate && !empty && (!p.own || !real);
         p.phase = p.generated ? std::clamp(static_cast<float>(content) /
                                                    static_cast<float>(window),
