@@ -67,5 +67,7 @@ extern const Spirv kHintFragSpirv;
 extern const Spirv kDenseFragSpirv;
 extern const Spirv kSplatCompSpirv;
 extern const Spirv kOfRefineCompSpirv;
+extern const Spirv kOfRefineQcomCompSpirv;
+extern const Spirv kPyramidQcomFragSpirv;
 
 }  // namespace framefx::luwes::shaders

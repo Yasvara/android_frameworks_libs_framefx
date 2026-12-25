@@ -49,11 +49,15 @@ bool SnapshotChannel(const uint8_t* shared, uint8_t* out);
 struct LuwesSettings {
     int multiplier = 0;
     Mode mode = Mode::kExtrapolate;
-    bool hudProtection = true;
     bool ownEngine = false;  // Luwes's own motion even where Qualcomm AFME runs
     PacingMode pacing = PacingMode::kMultiplier;
-    int targetFps = 0;
-    bool capReal = false;    // optional base-FPS limiter in Target FPS mode for power saving
+    int targetFps = 0;       // target FPS in kTargetFps, or base FPS cap in Custom Cadence
+    bool capReal = false;    // base-FPS limiter in Target FPS or Custom Cadence mode
+    bool lowLatency = false;
+    LuwesPresentMode presentMode = LuwesPresentMode::kAuto;
+    int minFps = 0;          // runtime auto-bypass floor (0 = off)
+    LuwesQuality quality = LuwesQuality::kBalanced;
+    int surfaceHz = 0;       // per-app surface refresh hint (0 = auto)
 
     bool on() const {
         return pacing == PacingMode::kTargetFps
@@ -61,9 +65,10 @@ struct LuwesSettings {
                        : (multiplier >= kMinMultiplier);
     }
     bool operator==(const LuwesSettings& o) const {
-        return multiplier == o.multiplier && mode == o.mode && hudProtection == o.hudProtection &&
-                ownEngine == o.ownEngine && pacing == o.pacing && targetFps == o.targetFps &&
-                capReal == o.capReal;
+        return multiplier == o.multiplier && mode == o.mode && ownEngine == o.ownEngine &&
+                pacing == o.pacing && targetFps == o.targetFps && capReal == o.capReal &&
+                lowLatency == o.lowLatency && presentMode == o.presentMode &&
+                minFps == o.minFps && quality == o.quality && surfaceHz == o.surfaceHz;
     }
     bool operator!=(const LuwesSettings& o) const { return !(*this == o); }
 };
@@ -210,7 +215,11 @@ struct LuwesStatus {
     float panelHz = 0.0f;
     uint32_t framesGenerated = 0;
     bool scene = false;          // generating on the game's scene before its HUD
-    bool hwOpticalFlow = false;  // clean-room Adreno VK_NV_optical_flow active
+    bool hwOpticalFlow = false;  // Adreno VK_NV_optical_flow active
+    bool depthActive = false;    // native scene depth bound in flow refinement
+    bool gameVelActive = false;  // game velocity buffer bound in flow refinement
+    bool bypassed = false;       // temporarily bypassed due to minFps floor
+    uint32_t gpuNs = 0;          // smoothed Luwes GPU time per real frame
 };
 
 // Encodes the Luwes status block (kLuwesStatusSize bytes).

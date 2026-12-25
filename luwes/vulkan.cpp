@@ -12,6 +12,7 @@
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <apex/display.h>
+#include <dlfcn.h>
 #include <log/log.h>
 
 #include <algorithm>
@@ -262,8 +263,43 @@ struct Frame {
     kelir::vulkan::Stage kelir;
     bool probed = false;  // carries thumbnails for the scene's orientation
     bool upTimed = false;  // wrote upscaling's two timestamps
+    bool luwesTimed = false;  // wrote Luwes analysis two timestamps
     bool velocityRead = false;  // copied the game's velocity and the field for a refit
 };
+
+VkPresentModeKHR desiredPresentMode(const LuwesSettings& luwes, bool fifoLatestReady = false) {
+    switch (luwes.presentMode) {
+        case LuwesPresentMode::kMailbox:
+            return VK_PRESENT_MODE_MAILBOX_KHR;
+        case LuwesPresentMode::kFifoRelaxed:
+            return fifoLatestReady ? VK_PRESENT_MODE_FIFO_LATEST_READY_EXT
+                                   : VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        case LuwesPresentMode::kAuto:
+            if (luwes.lowLatency && fifoLatestReady) return VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
+            return VK_PRESENT_MODE_FIFO_KHR;
+        case LuwesPresentMode::kFifo:
+        default:
+            return VK_PRESENT_MODE_FIFO_KHR;
+    }
+}
+
+void applySurfaceFrameRate(ANativeWindow* window, int hz) {
+    if (window == nullptr) return;
+    using SetWithStrategyFn = int32_t (*)(ANativeWindow*, float, int8_t, int8_t);
+    using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+    static const auto setWithStrategy = reinterpret_cast<SetWithStrategyFn>(
+            dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRateWithChangeStrategy"));
+    static const auto setFrameRate =
+            reinterpret_cast<SetFrameRateFn>(dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+    const float rate = hz > 0 ? static_cast<float>(hz) : 0.0f;
+    // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT = 0,
+    // ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS = 1 (allows seamless panel rate switch).
+    if (setWithStrategy != nullptr) {
+        setWithStrategy(window, rate, 0, rate > 0.0f ? 1 : 0);
+    } else if (setFrameRate != nullptr) {
+        setFrameRate(window, rate, 0);
+    }
+}
 
 // One recorded motion.comp dispatch.
 struct Dispatch {
@@ -281,7 +317,13 @@ struct Swapchain {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent = {};
     uint32_t transform = 0;
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    std::vector<VkPresentModeKHR> compatibleModes;
+    bool presentModeFallback = false;
     bool fifo = false;
+    bool presentId2Enabled = false;
+    uint64_t nextPresentId = 1;
+    int surfaceHzApplied = -1;
     uint32_t extraImages = 0;
     bool askedToRecreate = false;
     uint32_t presentsSinceAsk = 0;
@@ -572,8 +614,13 @@ struct Swapchain {
     Image hwFlow[2];
     Image ofMid[2];
     Image ofRefined[2];
-    VkDescriptorSet ofRefineSet[2][2] = {};
+    VkDescriptorSet ofRefineSet[kFrames][2] = {};
+    bool ofDepthLogged = false;
+    bool ofDepthActive = false;
+    bool ofGameVelActive = false;
     VkQueryPool timer = VK_NULL_HANDLE;  // kFrames x kTimestamps
+    VkQueryPool luwesTimer = VK_NULL_HANDLE;  // 2 * kFrames (live GPU cost telemetry)
+    uint32_t luwesGpuNs = 0;
     int captureLeft = 0;
     uint32_t captureFrame = 0;
     int64_t captureStart = 0;
@@ -598,6 +645,22 @@ struct Device {
     bool usable = false;  // driver entry points and memory properties at hand
     bool opticalFlow = false;
     bool subgroupControl = false;
+    bool subgroupRotate = false;
+    bool cubicWeights = false;
+    bool imageProcessing = false;
+    bool imageProcessing2 = false;
+    bool storeOpNone = false;
+    bool fifoLatestReady = false;
+    bool swapchainMaintenance1 = false;
+    bool presentWait2 = false;
+    bool presentTiming = false;
+    bool imageCompression = false;
+    bool rotatedCopy = false;
+    bool renderPassTransform = false;
+    bool pushDescriptor = false;
+    bool dynamicRenderingLocalRead = false;
+    uint32_t asyncComputeFamily = UINT32_MAX;
+    VkQueue asyncComputeQueue = VK_NULL_HANDLE;
     uint32_t ofMinWidth = 0;
     uint32_t ofMinHeight = 0;
     uint32_t ofMaxWidth = 0;
@@ -607,6 +670,7 @@ struct Device {
     PFN_vkDestroyOpticalFlowSessionNV DestroyOpticalFlowSessionNV = nullptr;
     PFN_vkBindOpticalFlowSessionImageNV BindOpticalFlowSessionImageNV = nullptr;
     PFN_vkCmdOpticalFlowExecuteNV CmdOpticalFlowExecuteNV = nullptr;
+    PFN_vkWaitForPresent2KHR WaitForPresent2KHR = nullptr;
     VkPhysicalDeviceMemoryProperties memory = {};
     float timestampPeriod = 0.0f;  // ns per tick, 0 without timestamps on graphics queues
     std::vector<std::pair<VkQueue, uint32_t>> queues;
@@ -617,6 +681,15 @@ struct Device {
     bool broken = false;
     VkSampler linear = VK_NULL_HANDLE;
     VkSampler nearest = VK_NULL_HANDLE;
+    VkSampler cubic = VK_NULL_HANDLE;
+    VkSampler boxFilter = VK_NULL_HANDLE;
+    VkSampler blockMatch = VK_NULL_HANDLE;
+    VkShaderModule ofRefineQcomMod = VK_NULL_HANDLE;
+    VkShaderModule pyramidQcomMod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ofRefineQcomLayout = VK_NULL_HANDLE;
+    VkPipelineLayout ofRefineQcomPipe = VK_NULL_HANDLE;
+    VkPipeline ofRefineQcom = VK_NULL_HANDLE;
+    VkPipeline pyramidQcom = VK_NULL_HANDLE;
     VkDescriptorSetLayout pyramidLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout motionLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout outputLayout = VK_NULL_HANDLE;
@@ -767,6 +840,13 @@ bool makeImage(Device& d, Image* out, VkFormat format, uint32_t width, uint32_t 
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCompressionControlEXT compCtrl = {};
+    if (d.imageCompression && (usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 &&
+        (usage & VK_IMAGE_USAGE_SAMPLE_BLOCK_MATCH_BIT_QCOM) == 0) {
+        compCtrl.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+        compCtrl.flags = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+        info.pNext = &compCtrl;
+    }
     if (d.vk.CreateImage(d.device, &info, nullptr, &out->image) != VK_SUCCESS) return false;
     VkMemoryRequirements req;
     d.vk.GetImageMemoryRequirements(d.device, out->image, &req);
@@ -823,6 +903,82 @@ VkSampler makeSampler(Device& d, VkFilter filter) {
     VkSampler sampler = VK_NULL_HANDLE;
     d.vk.CreateSampler(d.device, &info, nullptr, &sampler);
     return sampler;
+}
+
+VkSampler makeCubicSampler(Device& d) {
+    VkSamplerCubicWeightsCreateInfoQCOM weights = {};
+    weights.sType = VK_STRUCTURE_TYPE_SAMPLER_CUBIC_WEIGHTS_CREATE_INFO_QCOM;
+    weights.cubicWeights = VK_CUBIC_FILTER_WEIGHTS_CATMULL_ROM_QCOM;
+    VkSamplerCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.pNext = &weights;
+    info.magFilter = VK_FILTER_CUBIC_EXT;
+    info.minFilter = VK_FILTER_CUBIC_EXT;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = info.addressModeV = info.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    if (d.vk.CreateSampler(d.device, &info, nullptr, &sampler) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return sampler;
+}
+
+VkSampler makeBoxFilterSampler(Device& d) {
+    VkSamplerCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.flags = VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM;
+    info.magFilter = VK_FILTER_NEAREST;
+    info.minFilter = VK_FILTER_NEAREST;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = info.addressModeV = info.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    if (d.vk.CreateSampler(d.device, &info, nullptr, &sampler) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return sampler;
+}
+
+VkSampler makeBlockMatchSampler(Device& d) {
+    VkSamplerBlockMatchWindowCreateInfoQCOM bm = {};
+    bm.sType = VK_STRUCTURE_TYPE_SAMPLER_BLOCK_MATCH_WINDOW_CREATE_INFO_QCOM;
+    bm.windowExtent = {3, 3};
+    bm.windowCompareMode = VK_BLOCK_MATCH_WINDOW_COMPARE_MODE_MIN_QCOM;
+    VkSamplerCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.pNext = &bm;
+    info.flags = VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM;
+    info.magFilter = VK_FILTER_NEAREST;
+    info.minFilter = VK_FILTER_NEAREST;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = info.addressModeV = info.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    if (d.vk.CreateSampler(d.device, &info, nullptr, &sampler) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return sampler;
+}
+
+VkDescriptorSetLayout makeOfRefineQcomLayout(Device& d) {
+    VkDescriptorSetLayoutBinding bindings[10] = {};
+    for (uint32_t i = 0; i < 10; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                            : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    info.bindingCount = 10;
+    info.pBindings = bindings;
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    if (d.vk.CreateDescriptorSetLayout(d.device, &info, nullptr, &layout) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return layout;
 }
 
 // `sampled` combined image samplers, then `storage` storage images, from binding 0.
@@ -1088,6 +1244,33 @@ bool build(Device& d) {
         ok = d.r8Pass && d.pyramid && d.motion && d.hudPass && d.hud && d.distancePass &&
                 d.depth && d.ao && d.focus && d.motionPass && d.temporal && d.gi && d.hint &&
                 d.dense && d.splat && d.ofRefine && d.sun;
+        if (ok && d.cubicWeights) {
+            d.cubic = makeCubicSampler(d);
+        }
+        if (ok && d.imageProcessing) {
+            d.boxFilter = makeBoxFilterSampler(d);
+            d.pyramidQcomMod = makeModule(d, shaders::kPyramidQcomFragSpirv);
+            if (d.boxFilter != VK_NULL_HANDLE && d.pyramidQcomMod != VK_NULL_HANDLE) {
+                d.pyramidQcom = makeGraphics(d, d.pyramidQcomMod, d.pyramidPipe, d.r8Pass);
+            }
+        }
+        if (ok && d.imageProcessing2) {
+            d.blockMatch = makeBlockMatchSampler(d);
+            d.ofRefineQcomLayout = makeOfRefineQcomLayout(d);
+            d.ofRefineQcomMod = makeModule(d, shaders::kOfRefineQcomCompSpirv);
+            if (d.blockMatch != VK_NULL_HANDLE && d.ofRefineQcomLayout != VK_NULL_HANDLE &&
+                d.ofRefineQcomMod != VK_NULL_HANDLE) {
+                d.ofRefineQcomPipe = makePipelineLayout(d, d.ofRefineQcomLayout);
+                if (d.ofRefineQcomPipe != VK_NULL_HANDLE) {
+                    d.ofRefineQcom = makeCompute(d, d.ofRefineQcomMod, d.ofRefineQcomPipe, true);
+                }
+            }
+        }
+        if (ok) {
+            ALOGI("luwes: Adreno TP pipelines ready (cubic=%d boxFilter=%d blockMatch2=%d)",
+                  d.cubic != VK_NULL_HANDLE ? 1 : 0, d.pyramidQcom != VK_NULL_HANDLE ? 1 : 0,
+                  d.ofRefineQcom != VK_NULL_HANDLE ? 1 : 0);
+        }
     }
     d.built = ok;
     d.broken = !ok;
@@ -1256,7 +1439,7 @@ void destroyDeviceObjects(Device& d) {
     d.temporalUps.clear();
     for (VkPipeline p :
          {d.pyramid, d.motion, d.hud, d.depth, d.ao, d.focus, d.temporal, d.gi, d.hint, d.dense,
-          d.splat, d.ofRefine, d.sun, d.rays, d.history}) {
+          d.splat, d.ofRefine, d.ofRefineQcom, d.pyramidQcom, d.sun, d.rays, d.history}) {
         if (p != VK_NULL_HANDLE) d.vk.DestroyPipeline(d.device, p, nullptr);
     }
     for (VkRenderPass p : {d.r8Pass, d.hudPass, d.distancePass, d.motionPass}) {
@@ -1265,20 +1448,23 @@ void destroyDeviceObjects(Device& d) {
     for (VkShaderModule m : d.modules) {
         if (m != VK_NULL_HANDLE) d.vk.DestroyShaderModule(d.device, m, nullptr);
     }
+    for (VkShaderModule m : {d.ofRefineQcomMod, d.pyramidQcomMod}) {
+        if (m != VK_NULL_HANDLE) d.vk.DestroyShaderModule(d.device, m, nullptr);
+    }
     for (VkPipelineLayout l : {d.pyramidPipe, d.motionPipe, d.outputPipe, d.upscalePipe, d.hudPipe,
                                d.bandPipe, d.temporalPipe, d.temporalUpPipe, d.giPipe,
-                               d.densePipe, d.splatPipe, d.ofRefinePipe, d.raysPipe,
-                               d.historyPipe}) {
+                               d.densePipe, d.splatPipe, d.ofRefinePipe, d.ofRefineQcomPipe,
+                               d.raysPipe, d.historyPipe}) {
         if (l != VK_NULL_HANDLE) d.vk.DestroyPipelineLayout(d.device, l, nullptr);
     }
     for (VkDescriptorSetLayout l : {d.pyramidLayout, d.motionLayout, d.outputLayout,
                                     d.upscaleLayout, d.hudLayout, d.bandLayout, d.temporalLayout,
                                     d.temporalUpLayout, d.giLayout, d.denseLayout,
-                                    d.splatLayout, d.ofRefineLayout, d.raysLayout,
-                                    d.historyLayout}) {
+                                    d.splatLayout, d.ofRefineLayout, d.ofRefineQcomLayout,
+                                    d.raysLayout, d.historyLayout}) {
         if (l != VK_NULL_HANDLE) d.vk.DestroyDescriptorSetLayout(d.device, l, nullptr);
     }
-    for (VkSampler s : {d.linear, d.nearest}) {
+    for (VkSampler s : {d.linear, d.nearest, d.cubic, d.boxFilter, d.blockMatch}) {
         if (s != VK_NULL_HANDLE) d.vk.DestroySampler(d.device, s, nullptr);
     }
     if (d.cache != VK_NULL_HANDLE) d.vk.DestroyPipelineCache(d.device, d.cache, nullptr);
@@ -1516,6 +1702,18 @@ void harvest(Device& d, Swapchain& sc, Frame& f) {
             layerTimed = true;
         }
     }
+    if (f.luwesTimed && sc.luwesTimer != VK_NULL_HANDLE) {
+        f.luwesTimed = false;
+        uint64_t ticks[2] = {};
+        const uint32_t slot = static_cast<uint32_t>(&f - sc.frames) * 2;
+        if (d.vk.GetQueryPoolResults(d.device, sc.luwesTimer, slot, 2, sizeof(ticks), ticks,
+                                     sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            ticks[1] > ticks[0]) {
+            const auto ns = static_cast<uint32_t>(static_cast<double>(ticks[1] - ticks[0]) *
+                                                  d.timestampPeriod);
+            sc.luwesGpuNs = sc.luwesGpuNs == 0 ? ns : (sc.luwesGpuNs * 7 + ns) / 8;
+        }
+    }
     if (f.kelirOn) {
         // Under the HUD Kelir's work is the scene layer's.
         kelir::vulkan::stageRetired(d.device, sc.handle, f.kelir.serial,
@@ -1692,8 +1890,11 @@ void freeAnalysis(Device& d, Swapchain& sc) {
         freeImage(d, sc.hwFlow[p]);
         freeImage(d, sc.ofMid[p]);
         freeImage(d, sc.ofRefined[p]);
-        sc.ofRefineSet[p][0] = sc.ofRefineSet[p][1] = VK_NULL_HANDLE;
     }
+    for (int i = 0; i < kFrames; i++) {
+        sc.ofRefineSet[i][0] = sc.ofRefineSet[i][1] = VK_NULL_HANDLE;
+    }
+    sc.ofDepthLogged = false;
     sc.hwOpticalFlow = false;
     sc.ofGridW = 0;
     sc.ofGridH = 0;
@@ -1770,8 +1971,11 @@ void freeCommands(Device& d, Swapchain& sc) {
     }
     if (sc.commands != VK_NULL_HANDLE) d.vk.DestroyCommandPool(d.device, sc.commands, nullptr);
     if (sc.timer != VK_NULL_HANDLE) d.vk.DestroyQueryPool(d.device, sc.timer, nullptr);
+    if (sc.luwesTimer != VK_NULL_HANDLE) d.vk.DestroyQueryPool(d.device, sc.luwesTimer, nullptr);
     sc.commands = VK_NULL_HANDLE;
     sc.timer = VK_NULL_HANDLE;
+    sc.luwesTimer = VK_NULL_HANDLE;
+    sc.luwesGpuNs = 0;
     sc.family = UINT32_MAX;
 }
 
@@ -1869,6 +2073,13 @@ bool prepareCommands(Device& d, Swapchain& sc, uint32_t family) {
         if (d.vk.CreateQueryPool(d.device, &timer, nullptr, &sc.timer) != VK_SUCCESS) {
             sc.timer = VK_NULL_HANDLE;
         }
+        VkQueryPoolCreateInfo lTimer = {};
+        lTimer.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        lTimer.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        lTimer.queryCount = 2 * kFrames;
+        if (d.vk.CreateQueryPool(d.device, &lTimer, nullptr, &sc.luwesTimer) != VK_SUCCESS) {
+            sc.luwesTimer = VK_NULL_HANDLE;
+        }
     }
     VkFenceCreateInfo fence = {};
     fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -1943,27 +2154,7 @@ struct RayStats {
 // The camera's axes in world from a row-major view-projection: x along clip x, z against the
 // view direction (clip w), y completing a right-handed frame.
 void cameraAxes(const float vp[16], float out[16]) {
-    double z[3] = {-vp[12], -vp[13], -vp[14]};
-    double x[3] = {vp[0], vp[1], vp[2]};
-    const auto normalize = [](double* v) {
-        const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        if (l > 0) {
-            for (int k = 0; k < 3; k++) v[k] /= l;
-        }
-    };
-    normalize(z);
-    const double xz = x[0] * z[0] + x[1] * z[1] + x[2] * z[2];
-    for (int k = 0; k < 3; k++) x[k] -= xz * z[k];
-    normalize(x);
-    const double y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2],
-                         z[0] * x[1] - z[1] * x[0]};
-    std::fill(out, out + 16, 0.0f);
-    for (int k = 0; k < 3; k++) {
-        out[0 + k] = static_cast<float>(x[k]);
-        out[4 + k] = static_cast<float>(y[k]);
-        out[8 + k] = static_cast<float>(z[k]);
-    }
-    out[15] = 1.0f;
+    afme::framefx_afme_camera_axes(vp, out);
 }
 
 bool readOnlyDepth(VkImageLayout l) {
@@ -2011,7 +2202,11 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
         for (int k = 0; k < kLevels && ok; k++) {
             const uint32_t lw = levelWidth(sc, k);
             const uint32_t lh = levelHeight(sc, k);
-            ok = makeImage(d, &sc.luma[p][k], VK_FORMAT_R8_UNORM, lw, lh, r8);
+            VkImageUsageFlags lumaUsage = r8;
+            if (k == 0 && d.imageProcessing2) {
+                lumaUsage |= VK_IMAGE_USAGE_SAMPLE_BLOCK_MATCH_BIT_QCOM;
+            }
+            ok = makeImage(d, &sc.luma[p][k], VK_FORMAT_R8_UNORM, lw, lh, lumaUsage);
             if (ok) {
                 sc.lumaFb[p][k] = makeFramebuffer(d, d.r8Pass, {sc.luma[p][k].view}, lw, lh);
                 ok = sc.lumaFb[p][k] != VK_NULL_HANDLE;
@@ -2063,11 +2258,11 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
     // in flight for the HUD layer and one per view of the scene.
     // + one per image of the game's own, to resample it.
     constexpr uint32_t kSets =
-            2 * (kLevels + kMotionSets + 1) + 16 + 3 * kFrames + kSources + kMaxGameImages;
+            2 * (kLevels + kMotionSets + 1) + 16 + 5 * kFrames + kSources + kMaxGameImages;
     const VkDescriptorPoolSize sizes[] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-             2 * (kLevels + 6 * kMotionSets + 5) + 72 + 10 * kFrames + kSources + kMaxGameImages},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMotionSets + 6},
+             2 * (kLevels + 6 * kMotionSets + 5) + 72 + 28 * kFrames + kSources + kMaxGameImages},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kMotionSets + 6 + 2 * kFrames},
     };
     VkDescriptorPoolCreateInfo pool = {};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2124,14 +2319,29 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
     };
     const Binding global = {sc.global.view, general, d.nearest};
     const int top = kLevels - 1;
+    VkSampler colorWarpSampler = d.linear;
+    if (d.cubic != VK_NULL_HANDLE && d.instance.get_format_properties2 != nullptr &&
+        sc.watch.config().luwes.quality == LuwesQuality::kClean) {
+        VkFormatProperties2 fp = {};
+        fp.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        d.instance.get_format_properties2(d.physical, sc.format, &fp);
+        if ((fp.formatProperties.optimalTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT) != 0) {
+            colorWarpSampler = d.cubic;
+        }
+    }
+    const VkSampler pyrSampler =
+            (d.pyramidQcom != VK_NULL_HANDLE && d.boxFilter != VK_NULL_HANDLE) ? d.boxFilter
+                                                                               : d.linear;
     for (int p = 0; p < 2; p++) {
         const int q = 1 - p;
-        const Binding held = {sc.color[p].view, read, d.linear};
+        const Binding held = {sc.color[p].view, read, colorWarpSampler};
+        const Binding heldPyr = {sc.color[p].view, read, pyrSampler};
         if (generation) {
             for (int k = 0; k < kLevels; k++) {
                 sc.pyramidSet[p][k] = allocate(d.pyramidLayout);
-                const Binding source = k == 0 ? held
-                                              : Binding{sc.luma[p][k - 1].view, read, d.linear};
+                const Binding source = k == 0 ? heldPyr
+                                              : Binding{sc.luma[p][k - 1].view, read, pyrSampler};
                 bind(sc.pyramidSet[p][k], {source}, nullptr);
             }
             const auto motion = [&](MotionPass pass, int k, Binding parent, Binding input,
@@ -2161,7 +2371,7 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
         }
         // The HUD layer's two bind when the layer is made. Without generation, current and
         // previous both bind the held frame so output.frag's diff check exits before warping.
-        const Binding previous = generation ? Binding{sc.color[q].view, read, d.linear} : held;
+        const Binding previous = generation ? Binding{sc.color[q].view, read, colorWarpSampler} : held;
         const Binding phase =
                 generation ? Binding{sc.velocity.phase.view, general, d.linear} : held;
         sc.outputSet[p] = allocate(d.outputLayout);
@@ -2178,7 +2388,7 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
         ofCfg.min_height = d.ofMinHeight;
         ofCfg.max_width = d.ofMaxWidth;
         ofCfg.max_height = d.ofMaxHeight;
-        ofCfg.grid_size = 8;
+        ofCfg.grid_size = 4;
         ofCfg.perf_level = afme::kOfPerfMedium;
         ofCfg.target_budget_ns = 3'000'000ULL;
         ofCfg.fallback_streak_limit = 5;
@@ -2229,22 +2439,15 @@ bool allocateAnalysis(Device& d, Swapchain& sc, bool generation, bool layer) {
                                     VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV,
                                     sc.hwFlow[p].view, VK_IMAGE_LAYOUT_GENERAL) == VK_SUCCESS;
                 }
-                if (ofOk) {
-                    sc.ofRefineSet[p][0] = allocate(d.ofRefineLayout);
-                    sc.ofRefineSet[p][1] = allocate(d.ofRefineLayout);
-                    ofOk = sc.ofRefineSet[p][0] != VK_NULL_HANDLE &&
-                            sc.ofRefineSet[p][1] != VK_NULL_HANDLE;
-                }
-                if (ofOk) {
-                    const int q = 1 - p;
-                    const Binding raw = {sc.hwFlow[p].view, general, d.nearest};
-                    const Binding lCur = {sc.luma[p][0].view, read, d.linear};
-                    const Binding lPrev = {sc.luma[q][0].view, read, d.linear};
-                    const Binding midIn = {sc.ofMid[p].view, general, d.nearest};
-                    const Binding midOut = {sc.ofMid[p].view, general, VK_NULL_HANDLE};
-                    const Binding refOut = {sc.ofRefined[p].view, general, VK_NULL_HANDLE};
-                    bind(sc.ofRefineSet[p][0], {raw, raw, lCur, lCur, lCur, raw, lPrev}, &midOut);
-                    bind(sc.ofRefineSet[p][1], {raw, raw, lCur, lCur, lCur, midIn, lPrev}, &refOut);
+            }
+            if (ofOk) {
+                const VkDescriptorSetLayout refineLayout =
+                        d.ofRefineQcom != VK_NULL_HANDLE ? d.ofRefineQcomLayout : d.ofRefineLayout;
+                for (int i = 0; i < kFrames && ofOk; i++) {
+                    sc.ofRefineSet[i][0] = allocate(refineLayout);
+                    sc.ofRefineSet[i][1] = allocate(refineLayout);
+                    ofOk = sc.ofRefineSet[i][0] != VK_NULL_HANDLE &&
+                            sc.ofRefineSet[i][1] != VK_NULL_HANDLE;
                 }
             }
             if (ofOk) {
@@ -2547,8 +2750,9 @@ void writeImages(Device& d, VkDescriptorSet set, std::initializer_list<Binding> 
         writes[n].dstSet = set;
         writes[n].dstBinding = n;
         writes[n].descriptorCount = 1;
-        writes[n].descriptorType = n < storageFrom ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                                                   : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[n].descriptorType = (n >= storageFrom && b.sampler == VK_NULL_HANDLE)
+                ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[n].pImageInfo = &infos[n];
         n++;
     }
@@ -2669,17 +2873,7 @@ bool prepareRays(Device& d, Swapchain& sc) {
 // precision), `viewProjection` back. `vp` is row-major, clip = vp * world.
 // `vp` (row-major, clip = vp * world) on world around `eye`: vp T(eye), column-major.
 void towardEye(const float vp[16], const double eye[3], float out[16]) {
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            double w = vp[r * 4 + c];
-            if (c == 3) {
-                w += static_cast<double>(vp[r * 4]) * eye[0] +
-                        static_cast<double>(vp[r * 4 + 1]) * eye[1] +
-                        static_cast<double>(vp[r * 4 + 2]) * eye[2];
-            }
-            out[c * 4 + r] = static_cast<float>(w);
-        }
-    }
+    afme::framefx_afme_toward_eye(vp, eye, out);
 }
 
 // Frames whose view-projection was found camera-relative, and world-space, for the log.
@@ -2706,47 +2900,7 @@ bool heldEye(bool world, double eye[3]) {
 
 bool relativeCamera(const float vp[16], float inverse[16], float viewProjection[16],
                     double eye[3]) {
-    double m[16];
-    for (int i = 0; i < 16; i++) m[i] = vp[i];
-    // Inverse by cofactors.
-    double inv[16];
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
-    const double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-    if (!std::isfinite(det) || std::fabs(det) < 1e-30) return false;
-    for (double& v : inv) v /= det;
-    // The eye: the one point clip space puts at w 0 with x and y 0.
-    const double hx = inv[2], hy = inv[6], hz = inv[10], hw = inv[14];
-    eye[0] = eye[1] = eye[2] = 0;
-    if (std::fabs(hw) > 1e-12) {
-        eye[0] = hx / hw;
-        eye[1] = hy / hw;
-        eye[2] = hz / hw;
-    }
-    // inverse' = T(-eye) inv; vp' = vp T(eye). Both written column-major.
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            double v = inv[r * 4 + c];
-            if (r < 3) v -= eye[r] * inv[12 + c];
-            inverse[c * 4 + r] = static_cast<float>(v);
-        }
-    }
-    towardEye(vp, eye, viewProjection);
-    return true;
+    return afme::framefx_afme_relative_camera(vp, inverse, viewProjection, eye);
 }
 
 // Kelir's scene band at the game's scene size and format, made on first use and whenever either
@@ -4161,32 +4315,6 @@ bool recordVelocityHint(Device& d, Swapchain& sc, VkCommandBuffer cb, Frame& fra
     return true;
 }
 
-float HalfToFloat(uint16_t h) {
-    const uint32_t sign = (h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1f;
-    uint32_t man = h & 0x3ffu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) {
-            bits = sign;
-        } else {  // subnormal
-            exp = 127 - 15 + 1;
-            while ((man & 0x400u) == 0) {
-                man <<= 1;
-                exp--;
-            }
-            bits = sign | (exp << 23) | ((man & 0x3ffu) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (man << 13);
-    } else {
-        bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
-
 // The encoding last adopted for this game, kept across swapchains and launches: a new swapchain
 // (Luwes switched on, a resize) starts with it in use instead of waiting for camera motion. The
 // fit still checks it, and three clear contradictions drop it.
@@ -4244,91 +4372,56 @@ void fitVelocity(Device& d, Swapchain& sc, Frame& f) {
     const auto* raw = reinterpret_cast<const uint16_t*>(v.readMap[i]);
     const auto* field = reinterpret_cast<const uint16_t*>(v.readMap[i] + bytes / 2);
     const float levelToFrame = static_cast<float>(2 << kFinest);
-    // The search's mean match error over moving blocks: what the game's vectors should lower.
-    double errSum = 0;
-    uint32_t errCount = 0;
-    std::vector<VelocitySample> straight, flipped;
-    straight.reserve(gw * gh);
-    flipped.reserve(gw * gh);
-    for (uint32_t n = 0; n < gw * gh; n++) {
-        const float err = HalfToFloat(field[4 * n + 2]);
-        const float still = HalfToFloat(field[4 * n + 3]);
-        if (still > 0.02f) {
-            errSum += err;
-            errCount++;
-        }
-        // Textured (no motion matches badly) and matched: the search found the content's motion.
-        if (!(still > 2.0f * err + 0.02f) || err > 0.06f) continue;
-        const float cam[2] = {HalfToFloat(field[4 * n]) * levelToFrame,
-                              HalfToFloat(field[4 * n + 1]) * levelToFrame};
-        straight.push_back({{HalfToFloat(raw[4 * n]), HalfToFloat(raw[4 * n + 1])}, {cam[0], cam[1]}});
-        flipped.push_back({{HalfToFloat(raw[4 * n + 2]), HalfToFloat(raw[4 * n + 3])}, {cam[0], cam[1]}});
-    }
-    if (errCount > 0) {
-        const float mean = static_cast<float>(errSum / errCount);
+    const size_t total = size_t{gw} * gh;
+    std::vector<VelocitySample> straight(total), flipped(total);
+    const afme::VelocityFilterStatsFfi stats = afme::framefx_afme_filter_velocity_samples(
+            raw, field, total, levelToFrame,
+            reinterpret_cast<afme::VelocitySampleFfi*>(straight.data()),
+            reinterpret_cast<afme::VelocitySampleFfi*>(flipped.data()));
+    if (stats.err_count > 0) {
+        const float mean = static_cast<float>(stats.err_sum / stats.err_count);
         v.meanError = v.meanError == 0 ? mean : 0.8f * v.meanError + 0.2f * mean;
     }
     VelocityEncoding a = {}, b = {};
-    framefx_signals_fit_velocity(straight.data(), straight.size(), &a);
-    framefx_signals_fit_velocity(flipped.data(), flipped.size(), &b);
-    const bool flip = b.kind != 0 && (a.kind == 0 || b.confidence > a.confidence);
-    const VelocityEncoding& e = flip ? b : a;
-    v.last = e;
-    if (e.kind == 0) return;  // no camera motion to fit against
-    v.fits++;
-    // Engines store motion in texture or clip units: a fitted scale near the frame's size or
-    // half of it is that unit, exactly; the search's whole-pixel vectors only blur it.
-    VelocityEncoding snapped = e;
-    for (int k = 0; k < 2; k++) {
-        const float extent = static_cast<float>(k == 0 ? sc.extent.width : sc.extent.height);
-        for (const float unit : {extent, 0.5f * extent}) {
-            if (std::fabs(std::fabs(e.scale[k]) / unit - 1.0f) <= 0.25f) {
-                snapped.scale[k] = std::copysign(unit, e.scale[k]);
-                break;
-            }
-        }
-    }
-    // The search's vectors are whole pixels of a quarter-size level, so even a perfect fit leaves
-    // a residual; trust needs agreement more than a high score.
-    const bool sane = e.confidence >= 0.25f && e.inliers >= 0.6f;
-    if (!sane) return;  // too little or too mixed motion to tell
-    const VelocityEncoding& f2 = snapped;
-    const VelocityEncoding& c = v.candidate;
-    // 0.5 and 127/255 are the same zero to a fit.
-    const bool agrees = c.kind == f2.kind && v.candidateFlipped == flip &&
-            std::fabs(c.bias - f2.bias) < 0.01f &&
-            std::fabs(c.scale[0] - f2.scale[0]) <= 0.2f * std::fabs(f2.scale[0]) &&
-            std::fabs(c.scale[1] - f2.scale[1]) <= 0.2f * std::fabs(f2.scale[1]);
-    v.candidate = f2;
-    v.candidateFlipped = flip;
-    if (agrees) {
-        const bool fresh = v.kind == 0;
-        v.kind = e.kind;
-        v.flipped = flip;
-        v.bias = f2.bias;
-        // Smoothed once adopted; the first agreeing pair sets it.
-        for (int k = 0; k < 2; k++) {
-            v.scale[k] = fresh ? 0.5f * (c.scale[k] + f2.scale[k]) : 0.8f * v.scale[k] + 0.2f * f2.scale[k];
-        }
-        v.confidence = fresh ? f2.confidence : 0.8f * v.confidence + 0.2f * f2.confidence;
-        v.adopted++;
-        if (fresh) saveVelocityProfile(sc);
-    }
-    // The encoding in use, contradicted: dropped after three clear fits in a row say otherwise.
-    const bool same = v.kind == f2.kind && v.flipped == flip && std::fabs(v.bias - f2.bias) < 0.01f &&
-            std::signbit(v.scale[0]) == std::signbit(f2.scale[0]) &&
-            std::signbit(v.scale[1]) == std::signbit(f2.scale[1]);
-    if (v.kind != 0 && !same && ++v.contradicted >= 3) {
-        v.kind = 0;
-        v.contradicted = 0;
-    } else if (same) {
-        v.contradicted = 0;
-    }
+    framefx_signals_fit_velocity(straight.data(), stats.out_count, &a);
+    framefx_signals_fit_velocity(flipped.data(), stats.out_count, &b);
+    afme::VelocityAdoptStateFfi st = {};
+    std::memcpy(&st.candidate, &v.candidate, sizeof(st.candidate));
+    std::memcpy(&st.last, &v.last, sizeof(st.last));
+    st.bias = v.bias;
+    st.scale[0] = v.scale[0];
+    st.scale[1] = v.scale[1];
+    st.confidence = v.confidence;
+    st.fits = v.fits;
+    st.adopted = v.adopted;
+    st.contradicted = v.contradicted;
+    st.kind = v.kind;
+    st.flipped = v.flipped;
+    st.candidate_flipped = v.candidateFlipped;
+    const bool saveFresh = afme::framefx_afme_adopt_velocity_fit(
+            &st, reinterpret_cast<const afme::VelocityEncodingFfi*>(&a),
+            reinterpret_cast<const afme::VelocityEncodingFfi*>(&b), sc.extent.width,
+            sc.extent.height);
+    std::memcpy(&v.candidate, &st.candidate, sizeof(v.candidate));
+    std::memcpy(&v.last, &st.last, sizeof(v.last));
+    v.bias = st.bias;
+    v.scale[0] = st.scale[0];
+    v.scale[1] = st.scale[1];
+    v.confidence = st.confidence;
+    v.fits = st.fits;
+    v.adopted = st.adopted;
+    v.contradicted = st.contradicted;
+    v.kind = st.kind;
+    v.flipped = st.flipped;
+    v.candidateFlipped = st.candidate_flipped;
+    if (saveFresh) saveVelocityProfile(sc);
 }
 
 // from the scene layer), the scene layer when `taps` offers the game's scene, and with `history`
 // the luma pyramid and motion field against the previous frame. `generation`: generated frames
 // will read the held frame; alone, the real frame is composed at its present.
+void recordSplat(Device& d, Swapchain& sc, VkCommandBuffer cb, Mode mode, float t, bool splat);
+
 void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIndex, bool history,
                     bool generation, bool upscale, Frame& frame, Frame* capture,
                     const kelir::vulkan::Stage* stage, const lapis::Taps* taps,
@@ -4634,6 +4727,14 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
     }
     if (timed) vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer, base + 1);
 
+    const bool luwesTimed = generation && sc.luwesTimer != VK_NULL_HANDLE;
+    const uint32_t lSlot = luwesTimed ? static_cast<uint32_t>(&frame - sc.frames) * 2 : 0;
+    if (luwesTimed) {
+        vk.CmdResetQueryPool(cb, sc.luwesTimer, lSlot, 2);
+        vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sc.luwesTimer, lSlot);
+        frame.luwesTimed = true;
+    }
+
     // The pyramid of every held frame while generating, so the motion search always has the
     // previous one. Adreno hardware optical flow only reads level 0 (1/2 res).
     const bool useHwOfPyr = sc.hwOpticalFlow && !Engine::get().config().luwes.ownEngine;
@@ -4643,12 +4744,15 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
         const float sh = static_cast<float>(k == 0 ? sc.extent.height : levelHeight(sc, k - 1));
         const float params[16] = {1.0f / sw, 1.0f / sh, k == 0 ? 1.0f : 0.0f};
         // Motion is searched on the 3D under the HUD where there is one: the HUD stays out of it.
-        const VkDescriptorSet source = k == 0 && sc.afme.hasSharp[cur] &&
-                        sc.afme.scenePyramid[cur] != VK_NULL_HANDLE
-                ? sc.afme.scenePyramid[cur]
-                : sc.pyramidSet[cur][k];
+        const bool useScenePyr = k == 0 && sc.afme.hasSharp[cur] &&
+                sc.afme.scenePyramid[cur] != VK_NULL_HANDLE;
+        const VkDescriptorSet source =
+                useScenePyr ? sc.afme.scenePyramid[cur] : sc.pyramidSet[cur][k];
+        const VkPipeline pyrPipe = (!useScenePyr && d.pyramidQcom != VK_NULL_HANDLE)
+                ? d.pyramidQcom
+                : d.pyramid;
         fullscreen(vk, cb, d.r8Pass, sc.lumaFb[cur][k], levelWidth(sc, k), levelHeight(sc, k),
-                   d.pyramid, d.pyramidPipe, source, params);
+                   pyrPipe, d.pyramidPipe, source, params);
     }
     if (timed) vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer, base + 2);
 
@@ -4669,7 +4773,7 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
         if (useHwOf) {
             const int prev = 1 - cur;
             const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageMemoryBarrier preOf[3] = {};
+            VkImageMemoryBarrier preOf[4] = {};
             preOf[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             preOf[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             preOf[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
@@ -4687,16 +4791,21 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
             preOf[2].dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             preOf[2].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
             preOf[2].image = sc.hwFlow[cur].image;
+            preOf[3] = preOf[2];
+            preOf[3].image = sc.hwFlow[prev].image;
             vk.CmdPipelineBarrier(
                     cb,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 3, preOf);
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 4, preOf);
             VkOpticalFlowExecuteInfoNV exec = {};
             exec.sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_EXECUTE_INFO_NV;
+            // Bidirectional Adreno HW optical flow: cur->prev into hwFlow[cur] and prev->cur into
+            // hwFlow[prev] in the same GENERAL layout window for forward-backward occlusion checks.
             d.CmdOpticalFlowExecuteNV(cb, sc.ofSession[cur], &exec);
-            VkImageMemoryBarrier postOf[3] = {};
+            d.CmdOpticalFlowExecuteNV(cb, sc.ofSession[prev], &exec);
+            VkImageMemoryBarrier postOf[4] = {};
             postOf[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             postOf[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
             postOf[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -4712,44 +4821,147 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
             postOf[2].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             postOf[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             postOf[2].image = sc.hwFlow[cur].image;
+            postOf[3] = postOf[2];
+            postOf[3].image = sc.hwFlow[prev].image;
             vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                  0, 0, nullptr, 0, nullptr, 3, postOf);
-            vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefine);
+                                  0, 0, nullptr, 0, nullptr, 4, postOf);
+            const bool useQcomBm = d.ofRefineQcom != VK_NULL_HANDLE &&
+                    d.blockMatch != VK_NULL_HANDLE &&
+                    sc.watch.config().luwes.quality != LuwesQuality::kPerformance;
+            const VkPipeline refinePipeline = useQcomBm ? d.ofRefineQcom : d.ofRefine;
+            const VkPipelineLayout refinePipeLayout =
+                    useQcomBm ? d.ofRefineQcomPipe : d.ofRefinePipe;
+            vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, refinePipeline);
             const uint32_t gx = (sc.ofGridW + 7) / 8;
             const uint32_t gy = (sc.ofGridH + 7) / 8;
+            const uint32_t frameIdx = static_cast<uint32_t>(&frame - sc.frames);
+            const lapis::Tap* ofDt = game != nullptr && game->depth.image != VK_NULL_HANDLE &&
+                            (game->depth.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0
+                    ? &game->depth
+                    : nullptr;
+            const VkImageView ofDepthView =
+                    ofDt != nullptr ? depthViewFor(d, sc, *ofDt) : VK_NULL_HANDLE;
+            if (ofDepthView == VK_NULL_HANDLE) ofDt = nullptr;
+            const bool ofUseGame = useGame && gv.lastView != VK_NULL_HANDLE;
+            const lapis::Tap* ofVt = ofUseGame ? &game->velocity : nullptr;
+            const VkImageLayout ofRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            const VkImageLayout ofDepthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            const bool ofDtInPlace = ofDt != nullptr && readOnlyDepth(ofDt->layout);
+            if (ofDt != nullptr && !ofDtInPlace) {
+                imageBarrier(vk, cb, ofDt->image, ofDt->layout, ofDepthRead,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                             depthAspects(ofDt->format));
+            }
+            if (ofVt != nullptr && ofVt->layout != ofRead) {
+                imageBarrier(vk, cb, ofVt->image, ofVt->layout, ofRead,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            }
+            const VkImageLayout ofGen = VK_IMAGE_LAYOUT_GENERAL;
+            const Binding rawB = {sc.hwFlow[cur].view, ofGen, d.nearest};
+            const Binding bwdB = {sc.hwFlow[prev].view, ofGen, d.nearest};
+            const Binding lCurB = {sc.luma[cur][0].view, ofRead, d.linear};
+            const Binding lPrevB = {sc.luma[prev][0].view, ofRead, d.linear};
+            const Binding depthB = ofDt != nullptr
+                    ? Binding{ofDepthView, ofDtInPlace ? ofDt->layout : ofDepthRead, d.nearest}
+                    : lCurB;
+            const Binding velB = ofUseGame ? Binding{gv.lastView, ofRead, d.linear} : lCurB;
+            const Binding midInB = {sc.ofMid[cur].view, ofGen, d.nearest};
+            const Binding midOutB = {sc.ofMid[cur].view, ofGen, VK_NULL_HANDLE};
+            const Binding refOutB = {sc.ofRefined[cur].view, ofGen, VK_NULL_HANDLE};
+            if (useQcomBm) {
+                const Binding lCurBmB = {sc.luma[cur][0].view, ofRead, d.blockMatch};
+                const Binding lPrevBmB = {sc.luma[prev][0].view, ofRead, d.blockMatch};
+                writeImages(d, sc.ofRefineSet[frameIdx][0],
+                            {rawB, bwdB, lCurB, depthB, velB, rawB, lPrevB, midOutB, lCurBmB,
+                             lPrevBmB},
+                            7);
+                writeImages(d, sc.ofRefineSet[frameIdx][1],
+                            {rawB, bwdB, lCurB, depthB, velB, midInB, lPrevB, refOutB, lCurBmB,
+                             lPrevBmB},
+                            7);
+            } else {
+                writeImages(d, sc.ofRefineSet[frameIdx][0],
+                            {rawB, bwdB, lCurB, depthB, velB, rawB, lPrevB, midOutB}, 7);
+                writeImages(d, sc.ofRefineSet[frameIdx][1],
+                            {rawB, bwdB, lCurB, depthB, velB, midInB, lPrevB, refOutB}, 7);
+            }
+            int ofFlags = 1;  // kFlagHasBwdFlow
+            if (ofDt != nullptr) {
+                ofFlags |= 2;  // kFlagHasDepth
+                if (game->reversed) ofFlags |= 4;  // kFlagDepthRev
+                if (!sc.ofDepthLogged) {
+                    sc.ofDepthLogged = true;
+                    ALOGI("luwes: native depth bound to of_refine (reversed=%d, gameVel=%d)",
+                          game->reversed ? 1 : 0, ofUseGame ? 1 : 0);
+                }
+            }
+            if (ofUseGame) {
+                ofFlags |= 8;  // kFlagHasGameVel
+                if (gv.flipped) ofFlags |= 16;  // kFlagVelFlipY
+            }
+            sc.ofDepthActive = ofDt != nullptr;
+            sc.ofGameVelActive = ofUseGame;
+            const LuwesQuality qual = Engine::get().config().luwes.quality;
+            const float depthSigma = qual == LuwesQuality::kClean ? 0.03f
+                                     : qual == LuwesQuality::kPerformance ? 0.08f
+                                                                          : 0.05f;
+            const float fbThreshPx = qual == LuwesQuality::kClean ? 0.7f
+                                     : qual == LuwesQuality::kPerformance ? 1.5f
+                                                                          : 1.0f;
+            const float outlierPx = qual == LuwesQuality::kClean ? 2.5f
+                                    : qual == LuwesQuality::kPerformance ? 6.0f
+                                                                         : 4.0f;
             // Adreno VK_NV_optical_flow outputs forward flow (cur - prev) in 1/2-res pixels;
             // negate and double (-2.0) to obtain exact full-frame back vectors (prev - cur).
             float refineParams[16] = {
-                    0.0f, -2.0f, 0.05f, 0.02f,
-                    0.0f, 1.0f, 4.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, -2.0f, depthSigma, 0.02f,
+                    static_cast<float>(ofFlags), fbThreshPx, outlierPx,
+                    ofUseGame ? static_cast<float>(gv.kind) : 0.0f,
+                    gv.bias, gv.scale[0], gv.scale[1], ofUseGame ? 0.65f : 0.0f,
                     static_cast<float>(sc.alignedWidth), static_cast<float>(sc.alignedHeight),
                     static_cast<float>(sc.ofGridSize), 8.0f,
             };
-            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefinePipe, 0, 1,
-                                     &sc.ofRefineSet[cur][0], 0, nullptr);
-            vk.CmdPushConstants(cb, d.ofRefinePipe, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
+            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, refinePipeLayout, 0, 1,
+                                     &sc.ofRefineSet[frameIdx][0], 0, nullptr);
+            vk.CmdPushConstants(cb, refinePipeLayout, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
             vk.CmdDispatch(cb, gx, gy, 1);
             memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_ACCESS_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
             refineParams[0] = 1.0f;
-            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.ofRefinePipe, 0, 1,
-                                     &sc.ofRefineSet[cur][1], 0, nullptr);
-            vk.CmdPushConstants(cb, d.ofRefinePipe, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
+            vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, refinePipeLayout, 0, 1,
+                                     &sc.ofRefineSet[frameIdx][1], 0, nullptr);
+            vk.CmdPushConstants(cb, refinePipeLayout, VK_SHADER_STAGE_ALL, 0, 64, refineParams);
             vk.CmdDispatch(cb, gx, gy, 1);
             memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_ACCESS_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           VK_ACCESS_SHADER_READ_BIT);
+            if (ofDt != nullptr && !ofDtInPlace) {
+                imageBarrier(vk, cb, ofDt->image, ofDepthRead, ofDt->layout,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                             depthAspects(ofDt->format));
+            }
+            if (ofVt != nullptr && ofVt->layout != ofRead) {
+                imageBarrier(vk, cb, ofVt->image, ofRead, ofVt->layout,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            }
             if (timed) {
                 vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer,
                                      base + kPassTimestamps + capture->timedPasses++);
             }
         } else {
+            sc.ofDepthActive = false;
+            sc.ofGameVelActive = false;
             vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d.motion);
             for (const Dispatch& m : sc.motion[cur]) {
                 const uint32_t bw = levelWidth(sc, m.level) / 8;
@@ -4846,8 +5058,19 @@ void recordAnalysis(Device& d, Swapchain& sc, VkCommandBuffer cb, uint32_t appIn
                          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                          depthAspects(dt->format));
         }
+        // When not using per-phase game-velocity splatting, copy sc.velocity.dense -> phase once
+        // per real frame here instead of repeating the copy on every generated frame in recordOutput.
+        if (!dense) {
+            memoryBarrier(vk, cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            recordSplat(d, sc, cb, Mode::kInterpolate, 0.0f, false);
+        }
     }
     if (timed) vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.timer, base + 3);
+    if (luwesTimed) {
+        vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sc.luwesTimer, lSlot + 1);
+    }
     if (history && sc.velocity.written && ++sc.velocity.frames >= kVelocityFitPeriod) {
         // This frame's raw velocity and final field, for a refit once the frame retires.
         auto& gv = sc.velocity;
@@ -4960,15 +5183,20 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
     const VkDescriptorSet set = layered ? sc.afme.upReal[sc.current]
             : sceneWarp                 ? sc.afme.sceneWarp[sc.current]
                                         : sc.outputSet[sc.current];
-    // Luwes's own warp reads the dense field at this frame's phase.
+    // Luwes's own warp reads the dense field at this frame's phase. When !atPhase, recordAnalysis
+    // already copied sc.velocity.dense -> sc.velocity.phase once for all generated frames.
     const bool ownWarp = generated && !layered && !copyCurrent;
     const bool atPhase = ownWarp && sc.velocity.denseGame;
-    if (ownWarp) recordSplat(d, sc, cb, mode, t, atPhase);
+    if (atPhase) recordSplat(d, sc, cb, mode, t, true);
     const bool timed = capture != nullptr && capture->timed;
     const uint32_t at = timed ? static_cast<uint32_t>(capture - sc.frames) * kTimestamps + 4 +
                     2 * static_cast<uint32_t>(k)
                               : 0;
     if (timed) vk.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sc.timer, at);
+    const LuwesSettings& luwesCfg = Engine::get().config().luwes;
+    const float qBias = luwesCfg.quality == LuwesQuality::kClean ? 1.0f
+                        : luwesCfg.quality == LuwesQuality::kPerformance ? -1.0f
+                                                                         : 0.0f;
     const float params[16] = {
             static_cast<float>(sc.extent.width),
             static_cast<float>(sc.extent.height),
@@ -4985,7 +5213,9 @@ void recordOutput(Device& d, Swapchain& sc, const Output& out, VkCommandBuffer c
             sceneWarp ? 1.0f : 0.0f,
             1.0f,  // the dense field
             atPhase ? 1.0f : 0.0f,
-            (sc.hwOpticalFlow && !Engine::get().config().luwes.ownEngine) ? 1.0f : 0.0f,
+            (sc.hwOpticalFlow && !luwesCfg.ownEngine) ? 1.0f : 0.0f,
+            qBias,
+            0.0f,
     };
     if (finish == VK_NULL_HANDLE) {
         fullscreen(vk, cb, out.pass, sc.targets[index], sc.extent.width, sc.extent.height,
@@ -5054,7 +5284,7 @@ VkResult submit(const Fns& vk, VkQueue queue, VkCommandBuffer cb, uint32_t waits
 }
 
 void report(Swapchain& sc, const LuwesSettings& luwes, LuwesState state, int generated,
-            bool paced) {
+            bool paced, bool bypassed = false) {
     LuwesStatus& st = sc.status;
     st.state = state;
     st.reason = state == LuwesState::kDeclined ? sc.declined : LuwesReason::kNone;
@@ -5064,6 +5294,10 @@ void report(Swapchain& sc, const LuwesSettings& luwes, LuwesState state, int gen
     st.source = !sc.device->usable ? MotionSource::kNone
                                    : (hwOf ? MotionSource::kAfme : MotionSource::kBlockSearch);
     st.scene = sc.afme.hasSharp[sc.current] && sc.afme.hasSharp[1 - sc.current];
+    st.depthActive = hwOf && sc.ofDepthActive;
+    st.gameVelActive = hwOf && sc.ofGameVelActive;
+    st.bypassed = bypassed;
+    st.gpuNs = state == LuwesState::kRunning ? sc.luwesGpuNs : 0;
     st.width = static_cast<uint16_t>(sc.extent.width);
     st.height = static_cast<uint16_t>(sc.extent.height);
     st.multiplier = static_cast<uint8_t>(luwes.multiplier);
@@ -5151,9 +5385,9 @@ VkResult passOn(VkQueue queue, const VkPresentInfoKHR* info) {
 // its desired time and holds its image until the next one is shown, so the presents of one
 // interval need an image each and one more, or queueing blocks the game's render thread.
 // Presents wait in SurfaceFlinger for their refresh, a lead and a window ahead, and a slow game's
-// window holds up to kMaxPresents of them.
+// window holds up to kMaxPresents of them; +3 absorbs adaptive lead under thermal GPU throttling.
 uint32_t extraImages(const LuwesSettings& luwes) {
-    return static_cast<uint32_t>(luwes.on() ? kMaxPresents + 1 : 1);
+    return static_cast<uint32_t>(luwes.on() ? kMaxPresents + 3 : 1);
 }
 
 }  // namespace
@@ -5185,6 +5419,86 @@ VkResult createDevice(const framefx_vk_instance* in, VkPhysicalDevice physical,
         if (std::strcmp(ext, VK_NV_OPTICAL_FLOW_EXTENSION_NAME) == 0) hasOpticalFlowExt = true;
         if (std::strcmp(ext, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0) {
             hasSubgroupCtrlExt = true;
+        }
+        if (std::strcmp(ext, VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME) == 0) {
+            d->subgroupRotate = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_FILTER_CUBIC_WEIGHTS_EXTENSION_NAME) == 0) {
+            d->cubicWeights = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) == 0) {
+            d->imageProcessing = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) == 0) {
+            d->imageProcessing2 = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME) == 0) {
+            d->storeOpNone = true;
+        }
+        if (std::strcmp(ext, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) == 0) {
+            d->fifoLatestReady = true;
+        }
+        if (std::strcmp(ext, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0 ||
+            std::strcmp(ext, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0) {
+            d->swapchainMaintenance1 = true;
+        }
+        if (std::strcmp(ext, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) == 0) {
+            d->presentWait2 = true;
+        }
+        if (std::strcmp(ext, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0) {
+            d->presentTiming = true;
+        }
+        if (std::strcmp(ext, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) == 0) {
+            d->imageCompression = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME) == 0) {
+            d->rotatedCopy = true;
+        }
+        if (std::strcmp(ext, VK_QCOM_RENDER_PASS_TRANSFORM_EXTENSION_NAME) == 0) {
+            d->renderPassTransform = true;
+        }
+        if (std::strcmp(ext, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
+            d->pushDescriptor = true;
+        }
+        if (std::strcmp(ext, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) == 0) {
+            d->dynamicRenderingLocalRead = true;
+        }
+    }
+    if (d->presentWait2 && in->get_device_proc_addr != nullptr) {
+        d->WaitForPresent2KHR = reinterpret_cast<PFN_vkWaitForPresent2KHR>(
+                in->get_device_proc_addr(*device, "vkWaitForPresent2KHR"));
+        if (d->WaitForPresent2KHR == nullptr) d->presentWait2 = false;
+    }
+    // Discover dedicated async compute queue if present in device create info.
+    if (in->instance != VK_NULL_HANDLE && in->get_device_proc_addr != nullptr) {
+        static const auto getInstProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr"));
+        auto getQProps = getInstProc != nullptr
+                ? reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+                          getInstProc(in->instance, "vkGetPhysicalDeviceQueueFamilyProperties"))
+                : nullptr;
+        auto getDevQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(
+                in->get_device_proc_addr(*device, "vkGetDeviceQueue"));
+        if (getQProps != nullptr && getDevQueue != nullptr) {
+            uint32_t qCount = 0;
+            getQProps(physical, &qCount, nullptr);
+            if (qCount > 0 && qCount <= 16) {
+                std::vector<VkQueueFamilyProperties> qProps(qCount);
+                getQProps(physical, &qCount, qProps.data());
+                for (uint32_t i = 0; i < info->queueCreateInfoCount; i++) {
+                    const uint32_t fam = info->pQueueCreateInfos[i].queueFamilyIndex;
+                    if (fam < qCount && (qProps[fam].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 &&
+                        (qProps[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
+                        VkQueue aq = VK_NULL_HANDLE;
+                        getDevQueue(*device, fam, 0, &aq);
+                        if (aq != VK_NULL_HANDLE) {
+                            d->asyncComputeFamily = fam;
+                            d->asyncComputeQueue = aq;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     // motion.comp runs a block as one subgroup of at least 64 lanes.
@@ -5677,10 +5991,11 @@ VkResult createSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info,
     // Images for the generated frames, and the usage to copy from and render into every image.
     // Generated frames must not be dropped by an unthrottled queue.
     VkSwapchainCreateInfoKHR asked = *info;
+    const LuwesSettings luwesCfg = Engine::get().config().luwes;
     if (declined == LuwesReason::kNone) {
-        asked.minImageCount += extraImages(Engine::get().config().luwes);
+        asked.minImageCount += extraImages(luwesCfg);
         asked.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (Engine::get().config().luwes.on()) asked.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        if (luwesCfg.on()) asked.presentMode = desiredPresentMode(luwesCfg, d->fifoLatestReady);
     }
     auto sc = std::make_unique<Swapchain>();
     sc->device = d;
@@ -5697,7 +6012,54 @@ VkResult createSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info,
             freeGame(*d, *sc);
         }
     }
+    // Enable dynamic present-mode switching (swapchain_maintenance1) and present_id2 when
+    // supported, with automatic fallback if the surface rejects any mode or flag.
+    std::vector<VkPresentModeKHR> modeList;
+    VkSwapchainPresentModesCreateInfoEXT modesCi = {};
+    const void* basePNext = asked.pNext;
+    const VkSwapchainCreateFlagsKHR baseFlags = asked.flags;
+    if (declined == LuwesReason::kNone && d->swapchainMaintenance1) {
+        auto addMode = [&](VkPresentModeKHR m) {
+            if (std::find(modeList.begin(), modeList.end(), m) == modeList.end()) {
+                modeList.push_back(m);
+            }
+        };
+        addMode(asked.presentMode);
+        addMode(VK_PRESENT_MODE_FIFO_KHR);
+        addMode(VK_PRESENT_MODE_MAILBOX_KHR);
+        if (d->fifoLatestReady) addMode(VK_PRESENT_MODE_FIFO_LATEST_READY_EXT);
+        modesCi.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT;
+        modesCi.pNext = basePNext;
+        modesCi.presentModeCount = static_cast<uint32_t>(modeList.size());
+        modesCi.pPresentModes = modeList.data();
+        asked.pNext = &modesCi;
+    }
+    bool triedPresentId2 = false;
+    if (declined == LuwesReason::kNone && d->presentWait2) {
+        asked.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
+                VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+        triedPresentId2 = true;
+    }
     VkResult result = gHost.create_swapchain(device, &asked, allocator, swapchain);
+    if (result != VK_SUCCESS && (asked.pNext != basePNext || triedPresentId2)) {
+        // Retry without optional maintenance1 / presentId2 chaining if the surface rejected them.
+        asked.pNext = basePNext;
+        asked.flags = baseFlags;
+        modeList.clear();
+        triedPresentId2 = false;
+        result = gHost.create_swapchain(device, &asked, allocator, swapchain);
+    }
+    if (result != VK_SUCCESS && declined == LuwesReason::kNone && luwesCfg.on() &&
+        asked.minImageCount > info->minImageCount + kMaxPresents + 1) {
+        asked.minImageCount = info->minImageCount + kMaxPresents + 1;
+        result = gHost.create_swapchain(device, &asked, allocator, swapchain);
+    }
+    if (result != VK_SUCCESS && declined == LuwesReason::kNone &&
+        asked.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+        asked.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        sc->presentModeFallback = true;
+        result = gHost.create_swapchain(device, &asked, allocator, swapchain);
+    }
     if (result != VK_SUCCESS && sc->resized()) {
         freeGame(*d, *sc);
         asked.imageExtent = info->imageExtent;
@@ -5720,7 +6082,11 @@ VkResult createSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info,
     sc->format = info->imageFormat;
     sc->extent = asked.imageExtent;
     sc->transform = info->preTransform;
-    sc->fifo = asked.presentMode == VK_PRESENT_MODE_FIFO_KHR;
+    sc->presentMode = asked.presentMode;
+    sc->compatibleModes = std::move(modeList);
+    sc->presentId2Enabled = triedPresentId2;
+    sc->fifo = asked.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+            asked.presentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
     sc->extraImages = asked.minImageCount - info->minImageCount;
     sc->declined = declined;
     uint32_t count = 0;
@@ -5804,6 +6170,13 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
 
     sc.watch.refresh(engine);
     const LuwesSettings& luwes = sc.watch.config().luwes;
+    const int wantHz = luwes.on() ? luwes.surfaceHz : 0;
+    if (sc.window != nullptr && sc.surfaceHzApplied != wantHz) {
+        if (wantHz > 0 || sc.surfaceHzApplied > 0) {
+            applySurfaceFrameRate(sc.window, wantHz);
+        }
+        sc.surfaceHzApplied = wantHz;
+    }
     const int64_t now = Now();
     if (now - sc.refreshCheckedAt > kRefreshCheckNs) {
         const int64_t ns = gHost.refresh_ns(sc.handle);
@@ -5851,7 +6224,14 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
         if (!solo && !dec.process) freeAll(d, sc);
         sc.solo = solo;
     }
-    const bool fits = sc.fifo && sc.extraImages >= extraImages(luwes);
+    const VkPresentModeKHR wantMode = desiredPresentMode(luwes, d.fifoLatestReady);
+    const bool canSwitchModeLive = wantMode != sc.presentMode &&
+            std::find(sc.compatibleModes.begin(), sc.compatibleModes.end(), wantMode) !=
+                    sc.compatibleModes.end();
+    const bool modeOk = sc.presentMode == wantMode || canSwitchModeLive ||
+            (sc.presentModeFallback && sc.fifo);
+    const uint32_t minExtra = static_cast<uint32_t>(luwes.on() ? kMaxPresents + 1 : 1);
+    const bool fits = modeOk && sc.extraImages >= minExtra;
     if (dec.process && sc.declined == LuwesReason::kNone && (!fits || !d.built)) {
         if (!fits) {
             // Made before Luwes was on or with fewer presents per frame: a mode that drops frames
@@ -5927,17 +6307,24 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     if (outIndex >= sc.copied.size()) return plainly();
     Frame& f = sc.frames[sc.frameIndex];
     sc.frameIndex = (sc.frameIndex + 1) % kFrames;
-    if (f.pending) {
-        // Only blocks when the GPU is kFrames real frames behind.
-        if (d.vk.WaitForFences(d.device, 1, &f.fence, VK_TRUE, kFenceTimeoutNs) != VK_SUCCESS) {
+    // Cap GPU queue depth at 2 frames in flight (wait on the frame from 2 presents ago) so the
+    // CPU cannot stuff 3 full frames into the Adreno ring under thermal throttling, cutting
+    // GPU-to-display latency by ~1 real frame while keeping the GPU 100% fed.
+    auto retireFrame = [&](Frame& target) -> bool {
+        if (!target.pending) return true;
+        if (d.vk.WaitForFences(d.device, 1, &target.fence, VK_TRUE, kFenceTimeoutNs) !=
+            VK_SUCCESS) {
             sc.declined = LuwesReason::kResources;
             ALOGW("%s: luwes declined on Vulkan: GPU timeout", engine.package().c_str());
-            return plainly();
+            return false;
         }
-        d.vk.ResetFences(d.device, 1, &f.fence);
-        f.pending = false;
-        harvest(d, sc, f);
-    }
+        d.vk.ResetFences(d.device, 1, &target.fence);
+        target.pending = false;
+        harvest(d, sc, target);
+        return true;
+    };
+    if (!retireFrame(f)) return plainly();
+    if (!solo && !retireFrame(sc.frames[sc.frameIndex])) return plainly();
 
     if (sc.captureLeft == 0 && !sc.capture.active()) {
         sc.captureLeft = sc.capture.poll(now);
@@ -5945,11 +6332,11 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
             sc.captureFrame = 0;
             sc.captureStart = now;
             sc.capture.note(android::base::StringPrintf(
-                    "luwes vulkan %s %ux%u format %d %dx %s hud %d refresh_ns %lld",
+                    "luwes vulkan %s %ux%u format %d %dx %s refresh_ns %lld",
                     engine.package().c_str(), sc.extent.width, sc.extent.height, sc.format,
                     luwes.multiplier,
                     luwes.mode == Mode::kInterpolate ? "interpolate" : "extrapolate",
-                    luwes.hudProtection, static_cast<long long>(sc.refreshNs)));
+                    static_cast<long long>(sc.refreshNs)));
         }
     }
     Frame* capture = sc.captureLeft > 0 ? &f : nullptr;
@@ -6007,7 +6394,7 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     }
 
     const VkSemaphore copied = sc.copied[outIndex];
-    const bool reads = tapped && layer && ((!solo && luwes.hudProtection) || wanted);
+    const bool reads = tapped && layer && (!solo || wanted);
     const kelir::Plan* plan = config.kelir.get();
     recordAnalysis(d, sc, f.analysis, appIndex, dec.generate, !solo,
                    config.upscale.on(), f, capture, stage, reads ? &taps : nullptr, plan,
@@ -6054,6 +6441,19 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     for (int i = 0; i < count; i++) {
         const Present& p = order[i];
+        // Space multi-frame presents across their target VSyncs only when paced and not in
+        // low-latency mode; GPU-bound frames rely on SurfaceFlinger present-time stamping alone
+        // so the render thread is never stalled inside vkQueuePresentKHR.
+        if (i > 0 && !solo && !luwes.lowLatency && dec.plan.paced && sc.refreshNs > 0 &&
+            p.desired > 0) {
+            const int64_t lead = std::max<int64_t>(sc.refreshNs / 2, 2'000'000);
+            const int64_t paceAt = p.desired - lead;
+            const int64_t tNow = Now();
+            if (paceAt > tNow && paceAt - tNow <= sc.refreshNs) {
+                mark("pace", paceAt);
+                SleepUntil(paceAt);
+            }
+        }
         if (p.own) {
             // The game's image, as rendered or under a generated frame; drawing over it waits
             // for the analysis to have copied it. With Kelir it is always drawn over: the held
@@ -6079,9 +6479,49 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
                 }
             }
             VkPresentInfoKHR real = *info;
+            // Strip game-provided present timing structs when Luwes is pacing so libvulkan's
+            // PresentOneSwapchain does not overwrite sc.timing.stamp(sc.window, p.desired).
+            if (!solo && real.pNext != nullptr) {
+                auto isTiming = [](VkStructureType st) {
+                    return st == VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE ||
+                           st == static_cast<VkStructureType>(1000208001);
+                };
+                const auto* head = static_cast<const VkBaseInStructure*>(real.pNext);
+                while (head != nullptr && isTiming(head->sType)) head = head->pNext;
+                bool hasHiddenTiming = false;
+                for (const auto* n = head; n != nullptr; n = n->pNext) {
+                    if (isTiming(n->sType)) {
+                        hasHiddenTiming = true;
+                        break;
+                    }
+                }
+                real.pNext = hasHiddenTiming ? nullptr : static_cast<const void*>(head);
+            }
             real.waitSemaphoreCount = 1;
             real.pWaitSemaphores = &ready;
             real.pImageIndices = &outIndex;
+            VkSwapchainPresentModeInfoEXT liveMode = {};
+            VkPresentModeKHR liveModeVal = wantMode;
+            if (canSwitchModeLive && sc.presentMode != wantMode) {
+                liveMode.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+                liveMode.pNext = real.pNext;
+                liveMode.swapchainCount = 1;
+                liveMode.pPresentModes = &liveModeVal;
+                real.pNext = &liveMode;
+                sc.presentMode = wantMode;
+                sc.fifo = wantMode == VK_PRESENT_MODE_FIFO_KHR ||
+                        wantMode == VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
+            }
+            VkPresentId2KHR pid2 = {};
+            uint64_t pidVal = 0;
+            if (sc.presentId2Enabled) {
+                pidVal = sc.nextPresentId++;
+                pid2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+                pid2.pNext = real.pNext;
+                pid2.swapchainCount = 1;
+                pid2.pPresentIds = &pidVal;
+                real.pNext = &pid2;
+            }
             if (!solo) sc.timing.expect(sc.window, p.desired);
             sc.timing.stamp(sc.window, p.desired);
             mark("real", Now());
@@ -6116,6 +6556,28 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
         present.swapchainCount = 1;
         present.pSwapchains = &sc.handle;
         present.pImageIndices = &index;
+        VkSwapchainPresentModeInfoEXT genMode = {};
+        VkPresentModeKHR genModeVal = wantMode;
+        if (canSwitchModeLive && sc.presentMode != wantMode) {
+            genMode.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+            genMode.pNext = present.pNext;
+            genMode.swapchainCount = 1;
+            genMode.pPresentModes = &genModeVal;
+            present.pNext = &genMode;
+            sc.presentMode = wantMode;
+            sc.fifo = wantMode == VK_PRESENT_MODE_FIFO_KHR ||
+                    wantMode == VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
+        }
+        VkPresentId2KHR genPid2 = {};
+        uint64_t genPidVal = 0;
+        if (sc.presentId2Enabled) {
+            genPidVal = sc.nextPresentId++;
+            genPid2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+            genPid2.pNext = present.pNext;
+            genPid2.swapchainCount = 1;
+            genPid2.pPresentIds = &genPidVal;
+            present.pNext = &genPid2;
+        }
         sc.timing.expect(sc.window, p.desired);
         sc.timing.stamp(sc.window, p.desired);
         mark("gen", Now());
@@ -6165,7 +6627,7 @@ VkResult queuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
         sc.captureLeft--;
     }
     if (sc.meter.frame(now, presents) && !solo) {
-        report(sc, luwes, LuwesState::kRunning, generated, dec.plan.paced);
+        report(sc, luwes, LuwesState::kRunning, generated, dec.plan.paced, dec.plan.bypassed);
     }
     return result;
 }

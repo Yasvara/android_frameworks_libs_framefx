@@ -50,10 +50,64 @@ float mismatch(vec2 x, vec2 b) {
 
 float orderOf(float z) { return P(2).w > 0.5 ? 1.0 - z : z; }
 
+// Fast 3-tap half-res luma mismatch for photometric edge-aware coarse flow upsampling.
+float edgeMismatch(vec2 x, vec2 texel, float l0, float lx, float ly, vec2 bFrame) {
+    vec2 shift = 0.5 * bFrame;
+    float e = abs(l0 - textureLod(lumaBefore, (x + shift) * texel, 0.0).r);
+    e += abs(lx - textureLod(lumaBefore, (x + vec2(1.0, 0.0) + shift) * texel, 0.0).r);
+    e += abs(ly - textureLod(lumaBefore, (x + vec2(0.0, 1.0) + shift) * texel, 0.0).r);
+    return e;
+}
+
+// Joint luma-edge-aware upsampling of the coarse flow field (`ofRefined` or block field).
+// Interior pixels with uniform motion take the fast bilinear blend; silhouette pixels where the
+// 4 surrounding coarse blocks diverge by > 2 full-res pixels snap to the photometrically best
+// candidate (or static zero-motion on HUD/UI edges), eliminating 16px motion-boundary halos.
+vec4 upsampleField(vec2 x, vec2 uv) {
+    ivec2 fsize = textureSize(field, 0);
+    ivec2 flim = fsize - 1;
+    vec2 fc = uv * vec2(fsize) - 0.5;
+    ivec2 i0 = ivec2(floor(fc));
+    vec2 ff = clamp(fc - vec2(i0), 0.0, 1.0);
+    vec4 s00 = texelFetch(field, clamp(i0 + ivec2(0, 0), ivec2(0), flim), 0);
+    vec4 s10 = texelFetch(field, clamp(i0 + ivec2(1, 0), ivec2(0), flim), 0);
+    vec4 s01 = texelFetch(field, clamp(i0 + ivec2(0, 1), ivec2(0), flim), 0);
+    vec4 s11 = texelFetch(field, clamp(i0 + ivec2(1, 1), ivec2(0), flim), 0);
+    vec2 lo = min(min(s00.xy, s10.xy), min(s01.xy, s11.xy));
+    vec2 hi = max(max(s00.xy, s10.xy), max(s01.xy, s11.xy));
+    vec2 spread = (hi - lo) * P(1).y;
+    if (max(spread.x, spread.y) <= 2.0) {
+        return mix(mix(s00, s10, ff.x), mix(s01, s11, ff.x), ff.y);
+    }
+    vec2 texel = 1.0 / P(1).zw;
+    float l0 = textureLod(lumaNow, x * texel, 0.0).r;
+    float lx = textureLod(lumaNow, (x + vec2(1.0, 0.0)) * texel, 0.0).r;
+    float ly = textureLod(lumaNow, (x + vec2(0.0, 1.0)) * texel, 0.0).r;
+    float scale = P(1).y;
+    vec4 best = s00;
+    float bestCost = edgeMismatch(x, texel, l0, lx, ly, s00.xy * scale) +
+                     0.004 * dot(ff, ff);
+    float c10 = edgeMismatch(x, texel, l0, lx, ly, s10.xy * scale) +
+                0.004 * dot(ff - vec2(1.0, 0.0), ff - vec2(1.0, 0.0));
+    if (c10 < bestCost) { bestCost = c10; best = s10; }
+    float c01 = edgeMismatch(x, texel, l0, lx, ly, s01.xy * scale) +
+                0.004 * dot(ff - vec2(0.0, 1.0), ff - vec2(0.0, 1.0));
+    if (c01 < bestCost) { bestCost = c01; best = s01; }
+    float c11 = edgeMismatch(x, texel, l0, lx, ly, s11.xy * scale) +
+                0.004 * dot(ff - vec2(1.0, 1.0), ff - vec2(1.0, 1.0));
+    if (c11 < bestCost) { bestCost = c11; best = s11; }
+    // Protect crisp static HUD/UI edges against bleeding from adjacent moving blocks.
+    float cZero = edgeMismatch(x, texel, l0, lx, ly, vec2(0.0));
+    if (cZero < 0.045 && cZero + 0.02 < bestCost) {
+        best = vec4(0.0, 0.0, 1.0, 0.0);
+    }
+    return best;
+}
+
 void main() {
     vec2 x = gl_FragCoord.xy;
     vec2 uv = x / P(1).zw;
-    vec4 fieldSample = textureLod(field, uv, 0.0);
+    vec4 fieldSample = upsampleField(x, uv);
     vec2 block = fieldSample.xy * P(1).y;
     // The target covers the aligned frame; the game's buffers cover the frame.
     vec2 vuv = uv * P(2).xy;

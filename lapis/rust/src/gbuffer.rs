@@ -132,20 +132,55 @@ fn aspect(w: u32, h: u32) -> f32 {
 }
 
 fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
-    let mut m = [0.0f32; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            let mut s = 0.0f64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut m = [0.0f32; 16];
+        // SAFETY: Baseline ARMv8-A NEON (float64x2_t) is mandatory on AArch64; all indices < 16.
+        unsafe {
+            let mut b_lo = [vdupq_n_f64(0.0); 4];
+            let mut b_hi = [vdupq_n_f64(0.0); 4];
             for k in 0..4 {
-                s += f64::from(a[r * 4 + k]) * f64::from(b[k * 4 + c]);
+                let row = vld1q_f32(b.as_ptr().add(k * 4));
+                b_lo[k] = vcvt_f64_f32(vget_low_f32(row));
+                b_hi[k] = vcvt_high_f64_f32(row);
             }
-            m[r * 4 + c] = s as f32;
+            for r in 0..4 {
+                let a0 = f64::from(a[r * 4]);
+                let a1 = f64::from(a[r * 4 + 1]);
+                let a2 = f64::from(a[r * 4 + 2]);
+                let a3 = f64::from(a[r * 4 + 3]);
+                let mut lo = vmulq_n_f64(b_lo[0], a0);
+                let mut hi = vmulq_n_f64(b_hi[0], a0);
+                lo = vfmaq_n_f64(lo, b_lo[1], a1);
+                hi = vfmaq_n_f64(hi, b_hi[1], a1);
+                lo = vfmaq_n_f64(lo, b_lo[2], a2);
+                hi = vfmaq_n_f64(hi, b_hi[2], a2);
+                lo = vfmaq_n_f64(lo, b_lo[3], a3);
+                hi = vfmaq_n_f64(hi, b_hi[3], a3);
+                let out_row = vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi));
+                vst1q_f32(m.as_mut_ptr().add(r * 4), out_row);
+            }
         }
+        return m;
     }
-    m
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut m = [0.0f32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                let mut s = 0.0f64;
+                for k in 0..4 {
+                    s += f64::from(a[r * 4 + k]) * f64::from(b[k * 4 + c]);
+                }
+                m[r * 4 + c] = s as f32;
+            }
+        }
+        m
+    }
 }
 
-/// General 4x4 inverse in f64; None when singular.
+/// General 4x4 inverse in f64 (128-bit NEON float64x2_t on AArch64); None when singular.
 pub fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
     let mut a = [[0.0f64; 8]; 4];
     for r in 0..4 {
@@ -160,16 +195,45 @@ pub fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
             return None;
         }
         a.swap(col, pivot);
-        let p = a[col][col];
-        for v in a[col].iter_mut() {
-            *v /= p;
+        let inv_p = 1.0 / a[col][col];
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            // SAFETY: Baseline ARMv8-A NEON (float64x2_t); each row has 8 f64s (4 x 128-bit).
+            unsafe {
+                let prow = a[col].as_mut_ptr();
+                let p0 = vmulq_n_f64(vld1q_f64(prow), inv_p);
+                let p1 = vmulq_n_f64(vld1q_f64(prow.add(2)), inv_p);
+                let p2 = vmulq_n_f64(vld1q_f64(prow.add(4)), inv_p);
+                let p3 = vmulq_n_f64(vld1q_f64(prow.add(6)), inv_p);
+                vst1q_f64(prow, p0);
+                vst1q_f64(prow.add(2), p1);
+                vst1q_f64(prow.add(4), p2);
+                vst1q_f64(prow.add(6), p3);
+                for (r, row) in a.iter_mut().enumerate() {
+                    let f = row[col];
+                    if r != col && f != 0.0 {
+                        let rp = row.as_mut_ptr();
+                        vst1q_f64(rp, vfmsq_n_f64(vld1q_f64(rp), p0, f));
+                        vst1q_f64(rp.add(2), vfmsq_n_f64(vld1q_f64(rp.add(2)), p1, f));
+                        vst1q_f64(rp.add(4), vfmsq_n_f64(vld1q_f64(rp.add(4)), p2, f));
+                        vst1q_f64(rp.add(6), vfmsq_n_f64(vld1q_f64(rp.add(6)), p3, f));
+                    }
+                }
+            }
         }
-        let pivot_row = a[col];
-        for (r, row) in a.iter_mut().enumerate() {
-            let f = row[col];
-            if r != col && f != 0.0 {
-                for (v, p) in row.iter_mut().zip(pivot_row) {
-                    *v -= f * p;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for v in a[col].iter_mut() {
+                *v *= inv_p;
+            }
+            let pivot_row = a[col];
+            for (r, row) in a.iter_mut().enumerate() {
+                let f = row[col];
+                if r != col && f != 0.0 {
+                    for (v, p) in row.iter_mut().zip(pivot_row) {
+                        *v -= f * p;
+                    }
                 }
             }
         }
@@ -186,9 +250,24 @@ pub fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
 /// The view-projection without its jitter: the jitter adds `j * w` to clip x and y.
 pub fn unjittered(vp: &[f32; 16], jitter: [f32; 2]) -> [f32; 16] {
     let mut m = *vp;
-    for c in 0..4 {
-        m[c] -= jitter[0] * vp[12 + c];
-        m[4 + c] -= jitter[1] * vp[12 + c];
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: Baseline ARMv8-A NEON; `m` and `vp` have 16 f32 elements.
+        unsafe {
+            let w = vld1q_f32(vp.as_ptr().add(12));
+            let r0 = vfmsq_n_f32(vld1q_f32(vp.as_ptr()), w, jitter[0]);
+            let r1 = vfmsq_n_f32(vld1q_f32(vp.as_ptr().add(4)), w, jitter[1]);
+            vst1q_f32(m.as_mut_ptr(), r0);
+            vst1q_f32(m.as_mut_ptr().add(4), r1);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for c in 0..4 {
+            m[c] -= jitter[0] * vp[12 + c];
+            m[4 + c] -= jitter[1] * vp[12 + c];
+        }
     }
     m
 }

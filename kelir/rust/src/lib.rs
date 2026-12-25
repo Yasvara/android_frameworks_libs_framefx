@@ -13,4 +13,5 @@ mod lut;
 mod params;
 mod plan;
 mod rays;
+mod ring;
 mod section;

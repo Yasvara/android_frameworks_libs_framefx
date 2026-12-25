@@ -47,17 +47,33 @@ struct Granted {
     // transformFeedback and ray-tracing position fetch, beside rays: the game's geometry for
     // src/rays.h, its triangles readable where a ray meets them.
     bool capture = false;
-    // Adreno 825 / modern Vulkan capabilities for clean-room AFME & Luwes compute/sampling.
-    bool opticalFlow = false;      // VK_NV_optical_flow
-    bool subgroupControl = false;  // VK_EXT_subgroup_size_control (wave-64 lock)
-    bool cubicWeights = false;     // VK_QCOM_filter_cubic_weights (HW Catmull-Rom TP)
-    bool tileProperties = false;   // VK_QCOM_tile_properties
-    bool storeOpNone = false;      // VK_QCOM_render_pass_store_ops
+    // Adreno hardware capabilities for clean-room AFME, Luwes, Lapis & Kelir.
+    bool opticalFlow = false;            // VK_NV_optical_flow
+    bool subgroupControl = false;        // VK_EXT_subgroup_size_control (wave-64 lock)
+    bool subgroupRotate = false;         // VK_KHR_shader_subgroup_rotate
+    bool cubicWeights = false;           // VK_QCOM_filter_cubic_weights (HW Catmull-Rom TP)
+    bool imageProcessing = false;        // VK_QCOM_image_processing (HW box/weighted TP)
+    bool imageProcessing2 = false;       // VK_QCOM_image_processing2 (HW window block-match TP)
+    bool tileProperties = false;         // VK_QCOM_tile_properties
+    bool storeOpNone = false;            // VK_QCOM_render_pass_store_ops
+    bool fifoLatestReady = false;        // VK_EXT_present_mode_fifo_latest_ready
+    bool swapchainMaintenance1 = false;  // VK_KHR_swapchain_maintenance1 / EXT
+    bool presentWait2 = false;           // VK_KHR_present_id2 + VK_KHR_present_wait2
+    bool presentTiming = false;          // VK_EXT_present_timing
+    bool imageCompression = false;       // VK_EXT_image_compression_control
+    bool rotatedCopy = false;            // VK_QCOM_rotated_copy_commands
+    bool renderPassTransform = false;    // VK_QCOM_render_pass_transform
+    bool pushDescriptor = false;         // VK_KHR_push_descriptor
+    bool dynamicRenderingLocalRead = false;  // VK_KHR_dynamic_rendering_local_read
+    bool asyncCompute = false;           // dedicated async compute queue appended
 
     bool any() const {
         return queuePriority != 0 || deviceFault || astcDecode || pipelineFeedback || shading ||
-                rays || opticalFlow || subgroupControl || cubicWeights || tileProperties ||
-                storeOpNone;
+                rays || opticalFlow || subgroupControl || subgroupRotate || cubicWeights ||
+                imageProcessing || imageProcessing2 || tileProperties || storeOpNone ||
+                fifoLatestReady || swapchainMaintenance1 || presentWait2 || presentTiming ||
+                imageCompression || rotatedCopy || renderPassTransform || pushDescriptor ||
+                dynamicRenderingLocalRead || asyncCompute;
     }
 };
 
@@ -96,8 +112,18 @@ class DeviceRequest {
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR fetch_;
     VkPhysicalDeviceOpticalFlowFeaturesNV opticalFlow_;
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT subgroupControl_;
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR subgroupRotate_;
     VkPhysicalDeviceCubicWeightsFeaturesQCOM cubicWeights_;
+    VkPhysicalDeviceImageProcessingFeaturesQCOM imageProcessing_;
+    VkPhysicalDeviceImageProcessing2FeaturesQCOM imageProcessing2_;
     VkPhysicalDeviceTilePropertiesFeaturesQCOM tileProperties_;
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT fifoLatestReady_;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchainMaintenance1_;
+    VkPhysicalDevicePresentId2FeaturesKHR presentId2_;
+    VkPhysicalDevicePresentWait2FeaturesKHR presentWait2_;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT imageCompression_;
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dynamicRenderingLocalRead_;
+    float asyncComputePriority_ = 0.5f;
 };
 
 void onDevice(const framefx_vk_instance& in, VkDevice device, const Granted& granted);

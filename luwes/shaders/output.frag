@@ -207,8 +207,9 @@ void main() {
         if (atPhase) {
             q = p - bp * (1.0 - t);
         } else {
-            q = p - backAt(q) * (1.0 - t);
-            q = p - backAt(q) * (1.0 - t);
+            vec2 maxP = P(0).xy - 1.0;
+            q = clamp(p - backAt(q) * (1.0 - t), vec2(0.0), maxP);
+            q = clamp(p - edgeAwareBackAt(q) * (1.0 - t), vec2(0.0), maxP);
         }
         vec2 bq = atPhase ? bp : edgeAwareBackAt(q);
         vec3 c1 = sampleAt(current, q);
@@ -218,19 +219,33 @@ void main() {
         if (!atPhase && P(3).y > 0.5) {
             vec2 meta = flowMetaAt(q);
             float disocc = smoothstep(0.15, 0.85, meta.y);
+            float lowConf = 1.0 - smoothstep(0.20, 0.70, meta.x);
+            float rgbDist = distance(c0, c1) * 0.57735027;  // normalized RGB distance (1 / sqrt(3))
             float warpedErr = disagreement(c0, c1);
             float unwarpedErr = disagreement(before, now);
-            // Protect static overlays/subtitles where zero-motion agrees much better than warped.
-            if (unwarpedErr < 0.08 && warpedErr > unwarpedErr + 0.12) {
-                result = now;
-            } else {
-                // Single-source photometric snap eliminates double-image ghosting on disocclusions.
-                float eC0 = disagreement(c0, before);
-                float eC1 = disagreement(c1, now);
-                vec3 single = (eC1 + (1.0 - t) * 0.04 < eC0 + t * 0.04) ? c1 : c0;
-                float snapW = max(disocc, smoothstep(0.18, 0.55, warpedErr));
-                result = mix(warped, single, snapW);
+            vec3 unwarped = mix(before, now, t);
+            float qBias = P(3).z;
+            float rgbLo = clamp(0.10 - 0.03 * qBias, 0.05, 0.18);
+            float rgbHi = clamp(0.35 - 0.10 * qBias, 0.18, 0.50);
+            float lowConfGain = clamp(0.65 + 0.15 * qBias, 0.40, 0.85);
+            // Snap to single warped frame only for trusted disocclusions; untrusted photometric
+            // disagreement or low confidence falls back to the unwarped blend to kill ghosting.
+            vec3 single = mix(c0, c1, smoothstep(0.30, 0.70, t));
+            float trustedDisocc = disocc * smoothstep(0.35, 0.70, meta.x);
+            result = mix(warped, single, trustedDisocc);
+            float badWarp = clamp(max(smoothstep(rgbLo, rgbHi, rgbDist), lowConf * lowConfGain), 0.0, 1.0);
+            result = mix(result, unwarped, badWarp);
+            // Smooth static-overlay/HUD protection + center reticle guard when HUD is unseparated.
+            float staticProt = (1.0 - smoothstep(0.03, 0.12, unwarpedErr)) *
+                               smoothstep(unwarpedErr + 0.05, unwarpedErr + 0.18, warpedErr);
+            if (P(2).x < 0.5 && P(2).z < 0.5) {
+                vec2 uv = (p + 0.5) / P(0).xy;
+                vec2 cd = abs(uv - vec2(0.5));
+                if (cd.x <= 0.045 && cd.y <= 0.045) {
+                    staticProt = max(staticProt, 1.0 - smoothstep(0.04, 0.14, unwarpedErr));
+                }
             }
+            result = mix(result, unwarped, staticProt);
         } else {
             // At phase the pixel's content was splatted from the current frame, so c1 is it and c0
             // is what the frame before had there, maybe something in front of it.
@@ -245,8 +260,9 @@ void main() {
         if (atPhase) {
             q = p + bp * t;
         } else {
-            q = p + backAt(q) * t;
-            q = p + backAt(q) * t;
+            vec2 maxP = P(0).xy - 1.0;
+            q = clamp(p + backAt(q) * t, vec2(0.0), maxP);
+            q = clamp(p + edgeAwareBackAt(q) * t, vec2(0.0), maxP);
         }
         vec2 b = atPhase ? bp : edgeAwareBackAt(q);
         vec3 c1 = sampleAt(current, q);
@@ -254,8 +270,25 @@ void main() {
         float g = atPhase ? gameAt(p) : gameAt(q);
         if (!atPhase && P(3).y > 0.5) {
             vec2 meta = flowMetaAt(q);
-            float trust = meta.x * (1.0 - meta.y);
-            result = mix(now, c1, trust * (1.0 - disagreement(c0, c1) * 0.5));
+            float trust = smoothstep(0.20, 0.75, meta.x * (1.0 - meta.y));
+            float rgbDist = distance(c0, c1) * 0.57735027;
+            float warpedErr = disagreement(c0, c1);
+            float unwarpedErr = disagreement(before, now);
+            float staticProt = (1.0 - smoothstep(0.03, 0.12, unwarpedErr)) *
+                               smoothstep(unwarpedErr + 0.05, unwarpedErr + 0.18, warpedErr);
+            if (P(2).x < 0.5 && P(2).z < 0.5) {
+                vec2 uv = (p + 0.5) / P(0).xy;
+                vec2 cd = abs(uv - vec2(0.5));
+                if (cd.x <= 0.045 && cd.y <= 0.045) {
+                    staticProt = max(staticProt, 1.0 - smoothstep(0.04, 0.14, unwarpedErr));
+                }
+            }
+            float qBias = P(3).z;
+            float rgbLo = clamp(0.10 - 0.03 * qBias, 0.05, 0.18);
+            float rgbHi = clamp(0.35 - 0.10 * qBias, 0.18, 0.50);
+            float badWarp = smoothstep(rgbLo, rgbHi, rgbDist);
+            float warpW = trust * (1.0 - badWarp * 0.85) * (1.0 - staticProt);
+            result = mix(now, c1, warpW);
         } else {
             result = mix(c1, now, disagreement(c0, c1) * 0.5 * (1.0 - g));
             if (atPhase) result = mix(result, c0, coveredAt(p));

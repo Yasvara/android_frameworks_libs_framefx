@@ -6,16 +6,22 @@
 use core::mem::{offset_of, size_of};
 use core::slice;
 
+use crate::camera::{camera_axes, relative_camera, toward_eye};
 use crate::cut_neon::{
     eval_cut_fp16, eval_cut_luma_u8, eval_cut_unified, eval_flow_divergence, CutMetrics,
 };
 use crate::matrix_neon::{
     compute_reprojection_delta, invert_mat4x4, mul_mat4x4, unjitter_vp, ReprojResult,
 };
+use crate::orientation_neon::{compare_thumbs, vote_of, ThumbVote};
 use crate::params::{
     pack_flow_params, pack_warp_push_constants, OfFlowParams, OfWarpPushConstants,
 };
 use crate::session::{OfSessionConfig, OfSessionDecision, OfSessionState};
+use crate::velocity_neon::{
+    adopt_velocity_fit, filter_velocity_samples, half_to_f32, VelocityAdoptState, VelocityEncoding,
+    VelocityFilterStats, VelocitySample,
+};
 
 // Compile-time ABI layout verification against `luwes/of_ffi.h`.
 const _: () = assert!(size_of::<ReprojResult>() == 92 && offset_of!(ReprojResult, valid) == 88);
@@ -372,4 +378,181 @@ pub unsafe extern "C" fn framefx_afme_eval_cut_unified(
     eval_cut_unified(
         fp16_slice, fp16_count, p_slice, c_slice, luma_count, flow_slice, grid_w, grid_h,
     )
+}
+
+// --- Orientation thumbnail matcher (NEON) ---
+
+/// Compares two RGBA8 thumbnails across all 4 flip orientations using NEON.
+///
+/// # Safety
+/// `real_rgba` and `scene_rgba` must point to at least `w * h * 4` readable bytes (or be null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_compare_thumbs(
+    w: usize,
+    h: usize,
+    real_rgba: *const u8,
+    scene_rgba: *const u8,
+    current: i32,
+) -> ThumbVote {
+    let Some(bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return ThumbVote {
+            flat: true,
+            ..ThumbVote::default()
+        };
+    };
+    if real_rgba.is_null() || scene_rgba.is_null() || bytes == 0 {
+        return ThumbVote {
+            flat: true,
+            ..ThumbVote::default()
+        };
+    }
+    // SAFETY: Caller guarantees `real_rgba` holds `bytes` readable bytes.
+    let real = unsafe { slice::from_raw_parts(real_rgba, bytes) };
+    // SAFETY: Caller guarantees `scene_rgba` holds `bytes` readable bytes.
+    let scene = unsafe { slice::from_raw_parts(scene_rgba, bytes) };
+    compare_thumbs(w, h, real, scene, current)
+}
+
+/// Returns the winning orientation flip from a `ThumbVote`, or `-1`.
+///
+/// # Safety
+/// `v` must be a valid pointer to `ThumbVote` (or null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_vote_of(v: *const ThumbVote) -> i32 {
+    if v.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `v` is valid for reads.
+    unsafe { vote_of(&*v) }
+}
+
+// --- Camera basis & relative camera ---
+
+/// Extracts right-handed camera world axes from a row-major view-projection matrix.
+///
+/// # Safety
+/// `vp` and `out` must point to 16 `f32` elements each (or be null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_camera_axes(vp: *const f32, out: *mut f32) {
+    if vp.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees 16 readable `f32`s at `vp` and 16 writable `f32`s at `out`.
+    unsafe {
+        camera_axes(&*vp.cast::<[f32; 16]>(), &mut *out.cast::<[f32; 16]>());
+    }
+}
+
+/// Computes `vp * T(eye)` in `f64` and writes column-major `f32[16]` to `out`.
+///
+/// # Safety
+/// `vp` and `out` must point to 16 `f32`s; `eye` must point to 3 `f64`s (or be null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_toward_eye(
+    vp: *const f32,
+    eye: *const f64,
+    out: *mut f32,
+) {
+    if vp.is_null() || eye.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees valid array pointers per contract.
+    unsafe {
+        toward_eye(
+            &*vp.cast::<[f32; 16]>(),
+            &*eye.cast::<[f64; 3]>(),
+            &mut *out.cast::<[f32; 16]>(),
+        );
+    }
+}
+
+/// Inverts `vp` in `f64`, extracts camera `eye`, and writes camera-relative `inverse` and
+/// `view_projection` in column-major order.
+///
+/// # Safety
+/// `vp`, `inverse`, and `view_projection` must point to 16 `f32`s; `eye` to 3 `f64`s.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_relative_camera(
+    vp: *const f32,
+    inverse: *mut f32,
+    view_projection: *mut f32,
+    eye: *mut f64,
+) -> bool {
+    if vp.is_null() || inverse.is_null() || view_projection.is_null() || eye.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid array pointers per contract.
+    unsafe {
+        relative_camera(
+            &*vp.cast::<[f32; 16]>(),
+            &mut *inverse.cast::<[f32; 16]>(),
+            &mut *view_projection.cast::<[f32; 16]>(),
+            &mut *eye.cast::<[f64; 3]>(),
+        )
+    }
+}
+
+// --- Velocity readback filter (NEON) & adoption state machine ---
+
+/// Converts an IEEE-754 binary16 value to `f32`.
+#[no_mangle]
+pub extern "C" fn framefx_afme_half_to_float(h: u16) -> f32 {
+    half_to_f32(h)
+}
+
+/// Filters FP16 velocity readback blocks into straight and flipped `VelocitySample` arrays.
+///
+/// # Safety
+/// `raw` and `field` must point to `count * 4` readable `u16`s; `out_straight` and `out_flipped`
+/// must point to `count` writable `VelocitySample`s.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_filter_velocity_samples(
+    raw: *const u16,
+    field: *const u16,
+    count: usize,
+    level_to_frame: f32,
+    out_straight: *mut VelocitySample,
+    out_flipped: *mut VelocitySample,
+) -> VelocityFilterStats {
+    if raw.is_null()
+        || field.is_null()
+        || out_straight.is_null()
+        || out_flipped.is_null()
+        || count == 0
+    {
+        return VelocityFilterStats::default();
+    }
+    let Some(u16_len) = count.checked_mul(4) else {
+        return VelocityFilterStats::default();
+    };
+    // SAFETY: Caller guarantees buffer capacities match `count`.
+    unsafe {
+        filter_velocity_samples(
+            slice::from_raw_parts(raw, u16_len),
+            slice::from_raw_parts(field, u16_len),
+            count,
+            level_to_frame,
+            slice::from_raw_parts_mut(out_straight, count),
+            slice::from_raw_parts_mut(out_flipped, count),
+        )
+    }
+}
+
+/// Runs unit snapping, candidate agreement, EMA smoothing, and 3-strike contradiction drop.
+///
+/// # Safety
+/// `st`, `a`, and `b` must be valid pointers (or null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_afme_adopt_velocity_fit(
+    st: *mut VelocityAdoptState,
+    a: *const VelocityEncoding,
+    b: *const VelocityEncoding,
+    extent_w: u32,
+    extent_h: u32,
+) -> bool {
+    if st.is_null() || a.is_null() || b.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid pointers per contract.
+    unsafe { adopt_velocity_fit(&mut *st, &*a, &*b, extent_w, extent_h) }
 }

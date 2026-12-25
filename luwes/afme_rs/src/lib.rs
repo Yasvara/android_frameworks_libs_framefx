@@ -7,11 +7,14 @@
 
 #![no_std]
 
+pub mod camera;
 pub mod cut_neon;
 pub mod ffi;
 pub mod matrix_neon;
+pub mod orientation_neon;
 pub mod params;
 pub mod session;
+pub mod velocity_neon;
 
 #[cfg(test)]
 extern crate std;
@@ -382,5 +385,114 @@ mod tests {
             metrics.reason_mask,
             CUT_REASON_FP16_ERR | CUT_REASON_LUMA_SAD | CUT_REASON_FLOW_DIV
         );
+    }
+
+    #[test]
+    fn orientation_thumb_compare_and_vote_parity() {
+        use crate::orientation_neon::{compare_thumbs, compare_thumbs_scalar, vote_of};
+        const W: usize = 64;
+        const H: usize = 32;
+        let mut real = std::vec![0u8; W * H * 4];
+        let mut scene_flipy = std::vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let r = ((x * 4) & 0xff) as u8;
+                let g = ((y * 8) & 0xff) as u8;
+                let b = (((x + y) * 3) & 0xff) as u8;
+                let i = (y * W + x) * 4;
+                real[i] = r;
+                real[i + 1] = g;
+                real[i + 2] = b;
+                real[i + 3] = 255;
+                let fy = H - 1 - y;
+                let j = (fy * W + x) * 4;
+                scene_flipy[j] = r;
+                scene_flipy[j + 1] = g;
+                scene_flipy[j + 2] = b;
+                scene_flipy[j + 3] = 255;
+            }
+        }
+        let v1 = compare_thumbs(W, H, &real, &scene_flipy, 1);
+        let v2 = compare_thumbs_scalar(W, H, &real, &scene_flipy, 1);
+        assert!(!v1.flat);
+        assert_eq!(vote_of(&v1), 1);
+        assert_eq!(vote_of(&v2), 1);
+        assert!((v1.shown - 1.0).abs() < 1e-4);
+        assert!((v1.shown - v2.shown).abs() < 1e-4);
+        assert_eq!(v1.err[1], 0);
+    }
+
+    #[test]
+    fn camera_axes_and_relative_camera_roundtrip() {
+        use crate::camera::{camera_axes, relative_camera};
+        let f = 1.0f32 / (core::f32::consts::FRAC_PI_8).tan();
+        let vp = [
+            f / 1.5, 0.0, 0.0, -(f / 1.5) * 10.0, //
+            0.0, f, 0.0, -f * 5.0, //
+            0.0, 0.0, 0.0, 0.25, //
+            0.0, 0.0, -1.0, 20.0, //
+        ];
+        let mut axes = [0.0f32; 16];
+        camera_axes(&vp, &mut axes);
+        assert!((axes[0] - 1.0).abs() < 1e-5);
+        assert!((axes[5] - 1.0).abs() < 1e-5);
+        assert!((axes[10] - 1.0).abs() < 1e-5);
+        assert_eq!(axes[15], 1.0);
+
+        let mut inv = [0.0f32; 16];
+        let mut vp_rel = [0.0f32; 16];
+        let mut eye = [0.0f64; 3];
+        assert!(relative_camera(&vp, &mut inv, &mut vp_rel, &mut eye));
+        assert!((eye[0] - 10.0).abs() < 1e-4);
+        assert!((eye[1] - 5.0).abs() < 1e-4);
+        assert!((eye[2] - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn velocity_filter_and_adoption_state_machine() {
+        use crate::velocity_neon::{
+            adopt_velocity_fit, filter_velocity_samples, filter_velocity_samples_scalar,
+            half_to_f32, VelocityAdoptState, VelocityEncoding, VelocitySample,
+        };
+        assert!((half_to_f32(0x3c00) - 1.0).abs() < 1e-6);
+        assert!((half_to_f32(0x3800) - 0.5).abs() < 1e-6);
+        assert_eq!(half_to_f32(0x0000), 0.0);
+
+        let mut raw = [0u16; 32];
+        let mut field = [0u16; 32];
+        for i in 0..8 {
+            raw[i * 4] = 0x3800;
+            raw[i * 4 + 1] = 0x3c00;
+            field[i * 4] = 0x3c00;
+            field[i * 4 + 1] = 0x4000;
+            field[i * 4 + 2] = 0x211f;
+            field[i * 4 + 3] = 0x3800;
+        }
+        let mut s1 = [VelocitySample::default(); 8];
+        let mut f1 = [VelocitySample::default(); 8];
+        let mut s2 = [VelocitySample::default(); 8];
+        let mut f2 = [VelocitySample::default(); 8];
+        let st1 = filter_velocity_samples(&raw, &field, 8, 4.0, &mut s1, &mut f1);
+        let st2 = filter_velocity_samples_scalar(&raw, &field, 8, 4.0, &mut s2, &mut f2);
+        assert_eq!(st1.out_count, 8);
+        assert_eq!(st1.out_count, st2.out_count);
+        assert_eq!(st1.err_count, st2.err_count);
+
+        let mut adopt = VelocityAdoptState::default();
+        let fit = VelocityEncoding {
+            bias: 0.0,
+            scale: [1900.0, -1070.0],
+            residual: 0.1,
+            inliers: 0.9,
+            confidence: 0.8,
+            kind: 1,
+            _pad: [0; 3],
+        };
+        let empty = VelocityEncoding::default();
+        assert!(!adopt_velocity_fit(&mut adopt, &fit, &empty, 1920, 1080));
+        assert!(adopt_velocity_fit(&mut adopt, &fit, &empty, 1920, 1080));
+        assert_eq!(adopt.kind, 1);
+        assert!((adopt.scale[0] - 1920.0).abs() < 1e-3);
+        assert!((adopt.scale[1] - (-1080.0)).abs() < 1e-3);
     }
 }

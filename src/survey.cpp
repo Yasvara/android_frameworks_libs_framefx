@@ -7,22 +7,22 @@
 
 #include "src/survey.h"
 
-#include <atomic>
-#include <android-base/parseint.h>
 #include <android-base/stringprintf.h>
-#include <android-base/strings.h>
 #include <log/log.h>
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "lapis/projection.h"
 #include "lapis/recorder.h"
+#include "src/core_ffi.h"
 #include "src/engine.h"
 
 namespace framefx::survey {
@@ -41,101 +41,31 @@ using lapis::Step;
 using lapis::Target;
 
 constexpr char kProperty[] = "debug.framefx.survey";
-constexpr int kFramesPerShot = 2;
-constexpr int kMissesPerValue = 4;
 
-int gShotsLeft = 0;
-uint32_t gShot = 0;
-uint32_t gFrame = 0;
 const prop_info* gProp = nullptr;
-uint32_t gPropSerial = 0;
+FfxSurveyState gState = {0, 0, 0, 0, false, false, -1, false, 0};
+// Lock-free atomic mirrors for hot-path polling from recorder / vulkan threads.
 std::atomic<bool> gEnabled = false;
 std::atomic<bool> gDrawList = false;
 std::atomic<int> gCutDraw = -1;
-bool gFull = false;
 std::atomic<int> gMissesLeft = 0;
 
-std::string formatName(VkFormat f) {
-    switch (f) {
-        case VK_FORMAT_D16_UNORM: return "D16";
-        case VK_FORMAT_X8_D24_UNORM_PACK32: return "X8D24";
-        case VK_FORMAT_D32_SFLOAT: return "D32F";
-        case VK_FORMAT_S8_UINT: return "S8";
-        case VK_FORMAT_D16_UNORM_S8_UINT: return "D16S8";
-        case VK_FORMAT_D24_UNORM_S8_UINT: return "D24S8";
-        case VK_FORMAT_D32_SFLOAT_S8_UINT: return "D32FS8";
-        case VK_FORMAT_R8G8B8A8_UNORM: return "RGBA8";
-        case VK_FORMAT_R8G8B8A8_SRGB: return "RGBA8_SRGB";
-        case VK_FORMAT_B8G8R8A8_UNORM: return "BGRA8";
-        case VK_FORMAT_B8G8R8A8_SRGB: return "BGRA8_SRGB";
-        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "RGB10A2";
-        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "BGR10A2";
-        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return "R11G11B10F";
-        case VK_FORMAT_R16G16B16A16_SFLOAT: return "RGBA16F";
-        case VK_FORMAT_R16G16_SFLOAT: return "RG16F";
-        case VK_FORMAT_R16_SFLOAT: return "R16F";
-        case VK_FORMAT_R16_UNORM: return "R16";
-        case VK_FORMAT_R32_SFLOAT: return "R32F";
-        case VK_FORMAT_R32_UINT: return "R32UI";
-        case VK_FORMAT_R8_UNORM: return "R8";
-        case VK_FORMAT_R8G8_UNORM: return "RG8";
-        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return "RGB9E5";
-        default: return StringPrintf("fmt%d", f);
-    }
-}
-
-const char* loadName(VkAttachmentLoadOp op) {
-    switch (op) {
-        case VK_ATTACHMENT_LOAD_OP_LOAD: return "load";
-        case VK_ATTACHMENT_LOAD_OP_CLEAR: return "clear";
-        case VK_ATTACHMENT_LOAD_OP_DONT_CARE: return "dc";
-        default: return "none";
-    }
-}
-
-const char* storeName(VkAttachmentStoreOp op) {
-    switch (op) {
-        case VK_ATTACHMENT_STORE_OP_STORE: return "STORE";
-        case VK_ATTACHMENT_STORE_OP_DONT_CARE: return "dc";
-        default: return "none";
-    }
-}
-
-const char* layoutName(VkImageLayout l) {
-    switch (l) {
-        case VK_IMAGE_LAYOUT_UNDEFINED: return "undef";
-        case VK_IMAGE_LAYOUT_GENERAL: return "general";
-        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return "color";
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: return "ds_att";
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: return "ds_ro";
-        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return "shader_ro";
-        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: return "xfer_src";
-        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return "xfer_dst";
-        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL: return "d_att";
-        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL: return "d_ro";
-        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL: return "d_ro_s_att";
-        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL: return "d_att_s_ro";
-        case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL: return "ro";
-        case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL: return "att";
-        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: return "present";
-        default: return "other";
-    }
-}
-
-std::string usageName(VkImageUsageFlags u) {
-    std::string s;
-    const auto add = [&](VkImageUsageFlags bit, const char* name) {
-        if (u & bit) s += s.empty() ? name : std::string("|") + name;
-    };
-    add(VK_IMAGE_USAGE_TRANSFER_SRC_BIT, "xsrc");
-    add(VK_IMAGE_USAGE_TRANSFER_DST_BIT, "xdst");
-    add(VK_IMAGE_USAGE_SAMPLED_BIT, "SAMPLED");
-    add(VK_IMAGE_USAGE_STORAGE_BIT, "storage");
-    add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, "color");
-    add(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, "ds");
-    add(VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, "TRANSIENT");
-    add(VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, "input");
-    return s;
+FfxSurveyImageInfo toFfiImage(const Image& i) {
+    FfxSurveyImageInfo out = {};
+    out.id = i.id;
+    out.format = static_cast<int32_t>(i.format);
+    out.width = i.width;
+    out.height = i.height;
+    out.mips = i.mips;
+    out.layers = i.layers;
+    out.samples = static_cast<int32_t>(i.samples);
+    out.usage = static_cast<uint32_t>(i.usage);
+    out.swapchain = i.swapchain;
+    out.memory_type = i.memoryType;
+    out.lazy_mem = (i.memory & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+    out.descriptor_writes = i.descriptorWrites;
+    out.sampled_as = i.sampledAs;
+    return out;
 }
 
 class Log {
@@ -149,7 +79,8 @@ class Log {
 
     bool depth(ImageId id) const {
         const Image* i = image(id);
-        return i != nullptr && (lapis::IsDepthFormat(i->format) || lapis::IsDepthLikeFormat(i->format));
+        return i != nullptr &&
+                (lapis::IsDepthFormat(i->format) || lapis::IsDepthLikeFormat(i->format));
     }
 
     bool swapchain(ImageId id) const {
@@ -157,43 +88,41 @@ class Log {
         return i != nullptr && i->swapchain;
     }
 
-    // A swapchain image reads #0, as the game cannot tell them apart.
     uint32_t shown(ImageId id) const { return swapchain(id) ? 0 : id; }
 
     std::string target(const Target& t) const {
-        std::string s = StringPrintf("#%u %s", shown(t.image), formatName(t.format).c_str());
-        if (t.samples > 1) StringAppendF(&s, " x%d", t.samples);
-        StringAppendF(&s, " %s/%s", loadName(t.load), storeName(t.store));
-        if (t.final != VK_IMAGE_LAYOUT_UNDEFINED) StringAppendF(&s, ">%s", layoutName(t.final));
-        return s;
+        FfxSurveyTargetInfo info = {};
+        info.image = t.image;
+        info.swapchain = swapchain(t.image);
+        info.format = static_cast<int32_t>(t.format);
+        info.samples = static_cast<int32_t>(t.samples);
+        info.load = static_cast<int32_t>(t.load);
+        info.store = static_cast<int32_t>(t.store);
+        info.final_layout = static_cast<int32_t>(t.final);
+        char buf[160];
+        ffx_survey_fmt_target(&info, reinterpret_cast<uint8_t*>(buf), sizeof(buf));
+        return buf;
     }
 
     std::string brief(ImageId id) const {
         const Image* i = image(id);
-        if (i == nullptr) return StringPrintf("#%u", shown(id));
-        return StringPrintf("#%u %s %ux%u", shown(id), formatName(i->format).c_str(), i->width,
-                            i->height);
+        char buf[128];
+        if (i == nullptr) {
+            ffx_survey_fmt_brief(nullptr, shown(id), reinterpret_cast<uint8_t*>(buf), sizeof(buf));
+        } else {
+            const FfxSurveyImageInfo info = toFfiImage(*i);
+            ffx_survey_fmt_brief(&info, shown(id), reinterpret_cast<uint8_t*>(buf), sizeof(buf));
+        }
+        return buf;
     }
 
     std::string full(const Image& i) const {
-        std::string s = StringPrintf("#%u %s %ux%u", shown(i.id), formatName(i.format).c_str(),
-                                     i.width, i.height);
-        if (i.samples > 1) StringAppendF(&s, " x%d", i.samples);
-        if (i.mips > 1) StringAppendF(&s, " mips%u", i.mips);
-        if (i.layers > 1) StringAppendF(&s, " layers%u", i.layers);
-        StringAppendF(&s, " usage=%s mem=%d%s", usageName(i.usage).c_str(), i.memoryType,
-                      (i.memory & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) ? " LAZY" : "");
-        if (i.descriptorWrites > 0) {
-            StringAppendF(&s, " game-reads=%u as", i.descriptorWrites);
-            if (i.sampledAs & (1u << VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) s += " combined";
-            if (i.sampledAs & (1u << VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) s += " sampled";
-            if (i.sampledAs & (1u << VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)) s += " input";
-            if (i.sampledAs & (1u << VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) s += " storage";
-        }
-        return s;
+        const FfxSurveyImageInfo info = toFfiImage(i);
+        char buf[384];
+        ffx_survey_fmt_image_full(&info, reinterpret_cast<uint8_t*>(buf), sizeof(buf));
+        return buf;
     }
 
-    // Reads, frame-made images first and marked *, then up to a few textures.
     std::string reads(const std::vector<ImageId>& reads, const std::vector<ImageId>& made) const {
         std::vector<ImageId> first;
         std::vector<ImageId> rest;
@@ -215,8 +144,6 @@ bool zero(float v) {
     return std::fabs(v) < 1e-6f;
 }
 
-// Every perspective projection in the game's host-mapped memory: field of view, aspect, jitter
-// and the near and far planes under each depth convention.
 void scanProjections() {
     constexpr size_t kMaxMapping = 128ull << 20;
     constexpr size_t kBudget = 768ull << 20;
@@ -237,22 +164,10 @@ void scanProjections() {
         const auto* f = reinterpret_cast<const float*>(data);
         const size_t floats = size / sizeof(float);
         for (size_t i = 0; i + 16 <= floats; i += 4) {
-            // Reprojection matrices (clip to previous clip) sit near identity.
-            if (std::fabs(f[i] - 1.0f) < 0.05f && std::fabs(f[i + 5] - 1.0f) < 0.05f &&
-                std::fabs(f[i + 10] - 1.0f) < 0.5f && std::fabs(f[i + 15] - 1.0f) < 0.5f) {
-                bool near = true;
-                bool exact = true;
-                for (int k = 0; k < 16 && near; k++) {
-                    const float want = k % 5 == 0 ? 1.0f : 0.0f;
-                    const float d = std::fabs(f[i + k] - want);
-                    near = std::isfinite(f[i + k]) && d < 0.5f;
-                    exact = exact && d < 1e-6f;
-                }
-                if (near && !exact && reprojections.size() < 64) {
-                    std::string v;
-                    for (int k = 0; k < 16; k++) StringAppendF(&v, " %.5f", f[i + k]);
-                    reprojections[v]++;
-                }
+            if (reprojections.size() < 64 && ffx_survey_is_near_identity(f + i)) {
+                std::string v;
+                for (int k = 0; k < 16; k++) StringAppendF(&v, " %.5f", f[i + k]);
+                reprojections[v]++;
             }
             if (!zero(f[i + 1]) && !zero(f[i + 4])) continue;
             lapis::Projection p;
@@ -269,7 +184,8 @@ void scanProjections() {
         }
     });
     const double ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - start).count();
+                              std::chrono::steady_clock::now() - start)
+                              .count();
     ALOGI("survey   projections: %zu distinct in %.0f of %.0f MB mapped, %.1f ms", seen.size(),
           scanned / 1048576.0, mapped / 1048576.0, ms);
     for (const auto& [values, count] : reprojections) {
@@ -277,7 +193,8 @@ void scanProjections() {
     }
     std::vector<const Seen*> order;
     for (const auto& [key, s] : seen) order.push_back(&s);
-    std::sort(order.begin(), order.end(), [](const Seen* x, const Seen* y) { return x->count > y->count; });
+    std::sort(order.begin(), order.end(),
+              [](const Seen* x, const Seen* y) { return x->count > y->count; });
     for (size_t k = 0; k < order.size() && k < 10; k++) {
         const lapis::Projection& p = order[k]->p;
         std::string planes;
@@ -286,7 +203,9 @@ void scanProjections() {
                                           std::pair{lapis::DepthRange::kForwardGl, "gl"}}) {
             float n;
             float f;
-            if (p.planes(range, &n, &f)) StringAppendF(&planes, " | %s: near=%.4f far=%.1f", name, n, f);
+            if (p.planes(range, &n, &f)) {
+                StringAppendF(&planes, " | %s: near=%.4f far=%.1f", name, n, f);
+            }
         }
         ALOGI("survey   proj x%u %s fovY=%.1f aspect=%.3f jitter=(%.5f,%.5f) a=%.6f b=%.6f "
               "w=%+.0f%s | mem type %u",
@@ -295,9 +214,10 @@ void scanProjections() {
     }
 }
 
-void logFrame(const Frame& frame, const Images& images, const lapis::Roles& roles) {
+void logFrame(const Frame& frame, const Images& images, const lapis::Roles& roles, uint32_t shot,
+              uint32_t frameIdx) {
     const Log log(images);
-    const char* pkg = Engine::get().package().c_str();
+    const std::string& pkg = Engine::get().package();
     const lapis::Calls c = lapis::calls();
     std::vector<ImageId> referenced;
     const auto refer = [&](ImageId id, bool any = false) {
@@ -306,14 +226,19 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
             referenced.push_back(id);
         }
     };
-    ALOGI("survey %s shot %u frame %u: %zu events; calls so far rp %u rp2 %u rendering %u draw %u "
-          "submit %u submit2 %u execute %u",
-          pkg, gShot, gFrame, frame.steps.size(), c.renderPass, c.renderPass2, c.rendering, c.draw,
-          c.submit, c.submit2, c.execute);
-    if (gFrame == 0 && gFull) scanProjections();
+    {
+        FfxSurveyCalls fc = {c.renderPass, c.renderPass2, c.rendering, c.draw,
+                             c.submit,     c.submit2,     c.execute};
+        char hdr[512];
+        ffx_survey_fmt_frame_header(reinterpret_cast<const uint8_t*>(pkg.data()), pkg.size(), shot,
+                                    frameIdx, frame.steps.size(), &fc,
+                                    reinterpret_cast<uint8_t*>(hdr), sizeof(hdr));
+        ALOGI("%s", hdr);
+    }
+    if (frameIdx == 0 && gState.full) scanProjections();
     int n = 0;
     int uiPass = -1;
-    std::vector<ImageId> made;  // written as an attachment earlier in this frame
+    std::vector<ImageId> made;
     for (size_t index = 0; index < frame.steps.size(); index++) {
         const Step& e = frame.steps[index];
         if (!e.isPass) {
@@ -328,7 +253,8 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
                         const ImageId id = v & 0xffffff;
                         StringAppendF(&line, " %s=%s%s", point < 9 ? kPoints[point] : "?",
                                       log.brief(id).c_str(),
-                                      std::find(made.begin(), made.end(), id) != made.end() ? "*" : "");
+                                      std::find(made.begin(), made.end(), id) != made.end() ? "*"
+                                                                                            : "");
                         refer(id, true);
                     }
                     ALOGI("%s", line.c_str());
@@ -343,7 +269,9 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
                     break;
                 case OpKind::kLayout:
                     if (!log.depth(o.dst)) break;
-                    ALOGI("survey   layout #%u %s>%s", o.dst, layoutName(o.from), layoutName(o.to));
+                    ALOGI("survey   layout #%u %s>%s", o.dst,
+                          ffx_survey_layout_name(static_cast<int32_t>(o.from)),
+                          ffx_survey_layout_name(static_cast<int32_t>(o.to)));
                     refer(o.dst);
                     break;
                 case OpKind::kClear:
@@ -395,11 +323,10 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
         }
         ALOGI("%s", line.c_str());
         if (p.draws > 8 && !p.drawTrace.empty()) ALOGI("survey     draws %s", p.drawTrace.c_str());
-        // The constants of a single-draw pass that reads depth, a matrix per line.
         const bool readsDepth = std::any_of(p.reads.begin(), p.reads.end(),
                                             [&](ImageId id) { return log.depth(id); });
         for (const lapis::Constants& c :
-             readsDepth && gFull ? p.constants : std::vector<lapis::Constants>()) {
+             readsDepth && gState.full ? p.constants : std::vector<lapis::Constants>()) {
             ALOGI("survey     const draw %u set %u binding %u floats %zu shader %08x", c.draw, c.set,
                   c.binding, c.values.size(), c.shader);
             for (size_t k = 0; k < c.values.size(); k += 16) {
@@ -417,50 +344,24 @@ void logFrame(const Frame& frame, const Images& images, const lapis::Roles& role
     for (ImageId id : referenced) {
         if (const Image* i = log.image(id)) ALOGI("survey   image %s", log.full(*i).c_str());
     }
-    ALOGI("survey   lapis: tier %d miss %d | D #%u%s | S #%u | U pass %d > #%u | V #%u",
-          static_cast<int>(roles.tier), static_cast<int>(roles.miss), roles.depth,
-          roles.depthStored ? " stored" : "", roles.scene, uiPass, log.shown(roles.target),
-          roles.velocity);
+    FfxSurveyRoles fr = {};
+    fr.tier = static_cast<int32_t>(roles.tier);
+    fr.miss = static_cast<int32_t>(roles.miss);
+    fr.depth = roles.depth;
+    fr.depth_stored = roles.depthStored;
+    fr.scene = roles.scene;
+    fr.ui_pass = uiPass;
+    fr.target_shown = log.shown(roles.target);
+    fr.velocity = roles.velocity;
+    char sum[256];
+    ffx_survey_fmt_lapis_summary(&fr, reinterpret_cast<uint8_t*>(sum), sizeof(sum));
+    ALOGI("%s", sum);
 }
 
-// The value the property holds now, and whether it names this process. Takes its options.
-bool readProperty(std::string* value) {
-    if (gProp == nullptr) gProp = __system_property_find(kProperty);
-    if (gProp == nullptr) return false;
-    __system_property_read_callback(
-            gProp,
-            [](void* cookie, const char*, const char* v, uint32_t serial) {
-                *static_cast<std::string*>(cookie) = v;
-                gPropSerial = serial;
-            },
-            value);
-    // A package covers its own processes too, such as `pkg:render`.
-    const std::string& process = Engine::get().package();
-    const std::string pkg = process.substr(0, process.find(':'));
-    bool named = false;
-    bool full = false;
-    bool draws = false;
-    bool misses = false;
-    int cut = -1;
-    for (const std::string& word : android::base::Split(*value, ",")) {
-        if (word == pkg) {
-            named = true;
-        } else if (word == "full") {
-            full = true;
-        } else if (word == "draws") {
-            draws = true;
-        } else if (word == "misses") {
-            misses = true;
-        } else if (android::base::StartsWith(word, "cut=")) {
-            android::base::ParseInt(word.substr(4), &cut, 0);
-        }
-    }
-    gFull = full;
-    gDrawList = draws;
-    gCutDraw = cut;
-    gMissesLeft = named && misses ? kMissesPerValue : 0;
-    return named;
-}
+struct PropRead {
+    std::string value;
+    uint32_t serial = 0;
+};
 
 }  // namespace
 
@@ -469,35 +370,25 @@ bool enabled() {
 }
 
 bool shooting() {
-    return gShotsLeft > 0;
+    return gState.shots_left > 0;
 }
 
 bool drawList() {
     return gDrawList.load(std::memory_order_relaxed) && shooting();
 }
 
-struct StartWords {
-    bool atlas = false;
-    bool textCost = false;
-    bool fontScan = false;
-};
-
-static const StartWords& startWords() {
-    static const StartWords words = [] {
-        StartWords w;
+static const FfxSurveyStartWords& startWords() {
+    static const FfxSurveyStartWords words = [] {
+        FfxSurveyStartWords w = {};
         char value[PROP_VALUE_MAX] = {};
-        if (__system_property_get(kProperty, value) <= 0) return w;
+        const int len = __system_property_get(kProperty, value);
+        if (len <= 0) return w;
         const std::string& process = Engine::get().package();
-        const std::string pkg = process.substr(0, process.find(':'));
-        bool named = false;
-        for (const std::string& word : android::base::Split(value, ",")) {
-            named = named || word == pkg;
-            w.atlas = w.atlas || word == "atlas";
-            w.textCost = w.textCost || word == "textcost";
-            w.fontScan = w.fontScan || word == "fontscan";
-        }
-        if (!named) w = StartWords();
-        ALOGI("survey: atlas %d textcost %d fontscan %d for %s", w.atlas, w.textCost, w.fontScan,
+        ffx_survey_parse_start_words(reinterpret_cast<const uint8_t*>(value),
+                                     static_cast<size_t>(len),
+                                     reinterpret_cast<const uint8_t*>(process.data()),
+                                     process.size(), &w);
+        ALOGI("survey: atlas %d textcost %d fontscan %d for %s", w.atlas, w.text_cost, w.font_scan,
               process.c_str());
         return w;
     }();
@@ -509,11 +400,11 @@ bool atlas() {
 }
 
 bool textCost() {
-    return startWords().textCost;
+    return startWords().text_cost;
 }
 
 bool fontScan() {
-    return startWords().fontScan;
+    return startWords().font_scan;
 }
 
 int cutDraw() {
@@ -521,33 +412,46 @@ int cutDraw() {
 }
 
 bool wantsFrame() {
-    if (gShotsLeft > 0) return true;
-    // A new value turns the survey on or off for this process, and asks for another shot.
+    if (gState.shots_left > 0) return true;
     if (gProp == nullptr) gProp = __system_property_find(kProperty);
-    if (gProp == nullptr || __system_property_serial(gProp) == gPropSerial) return false;
-    std::string value;
-    const bool named = readProperty(&value);
-    const bool was = gEnabled.exchange(named, std::memory_order_relaxed);
-    if (!named || !was) return false;
-    gShotsLeft = kFramesPerShot;
-    gShot++;
-    gFrame = 0;
-    ALOGI("survey: shot %u", gShot);
+    if (gProp == nullptr || __system_property_serial(gProp) == gState.prop_serial) return false;
+    PropRead rd;
+    __system_property_read_callback(
+            gProp,
+            [](void* cookie, const char*, const char* v, uint32_t serial) {
+                auto* out = static_cast<PropRead*>(cookie);
+                out->value = v;
+                out->serial = serial;
+            },
+            &rd);
+    const std::string& process = Engine::get().package();
+    FfxSurveyOptions opts = {};
+    ffx_survey_parse_property(reinterpret_cast<const uint8_t*>(rd.value.data()), rd.value.size(),
+                              reinterpret_cast<const uint8_t*>(process.data()), process.size(),
+                              &opts);
+    const bool started = ffx_survey_on_property_change(&gState, rd.serial, &opts);
+    gEnabled.store(gState.enabled, std::memory_order_relaxed);
+    gDrawList.store(gState.draw_list, std::memory_order_relaxed);
+    gCutDraw.store(gState.cut_draw, std::memory_order_relaxed);
+    gMissesLeft.store(gState.misses_left, std::memory_order_relaxed);
+    if (!started) return false;
+    ALOGI("survey: shot %u", gState.shot);
     return true;
 }
 
 void onFrame(const Frame& frame, const Images& images, const lapis::Roles& roles) {
-    if (gShotsLeft <= 0) return;
-    logFrame(frame, images, roles);
-    gFrame++;
-    gShotsLeft--;
+    uint32_t shot = 0;
+    uint32_t frameIdx = 0;
+    if (!ffx_survey_consume_frame(&gState, &shot, &frameIdx)) return;
+    logFrame(frame, images, roles, shot, frameIdx);
 }
 
 void onMiss(const Frame& frame, const Images& images, const lapis::Roles& roles) {
     if (gMissesLeft.load(std::memory_order_relaxed) <= 0) return;
     gMissesLeft--;
+    ffx_survey_consume_miss(&gState);
     ALOGI("survey: miss");
-    logFrame(frame, images, roles);
+    logFrame(frame, images, roles, gState.shot, gState.frame);
 }
 
 }  // namespace framefx::survey

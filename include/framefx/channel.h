@@ -101,20 +101,35 @@ inline constexpr uint8_t kLepasMajor = 1;
 
 // Luwes section v1, 8 bytes:
 //   0 u8 major (1)  1 u8 multiplier: 0 off (or Target FPS mode), else 2..4 presents per real frame
-//   2 u8 mode       3 u8 flags: bit0 HUD protection, bit1 Luwes's own motion over Qualcomm AFME,
-//                               bit2 Target FPS pacing mode, bit3 cap real game FPS for power
-//   4 u8 targetFps: 0 in Multiplier mode, else 30..240 Hz when bit2 is set
-//   5..7 u8[3] 0
+//   2 u8 mode       3 u8 flags: bit0 reserved (legacy, ignored on decode, written 0),
+//                               bit1 Luwes's own motion over Qualcomm AFME,
+//                               bit2 Target FPS pacing mode,
+//                               bit3 cap real game FPS (Target FPS power cap, or Custom Cadence
+//                                    base FPS cap when bit2 is clear),
+//                               bit4 low-latency pacing,
+//                               bits5..6 present mode (0 Auto, 1 FIFO, 2 Mailbox, 3 FIFO Relaxed)
+//   4 u8 targetFps: 0 in uncapped Multiplier mode, 30..240 Hz in Target FPS mode, or 20..120 Hz
+//                   base FPS cap in Custom Cadence mode (bit2=0, bit3=1)
+//   5 u8 minFps:    0 off, else 15..60 Hz runtime auto-bypass floor
+//   6 u8 quality:   0 Balanced, 1 Clean (low ghosting), 2 Performance
+//   7 u8 surfaceHz: 0 Auto, else 30..240 Hz per-app surface refresh hint
 inline constexpr size_t kLuwesSectionSize = 8;
 inline constexpr uint8_t kLuwesMajor = 1;
-inline constexpr uint8_t kLuwesHudProtection = 1u << 0;
+inline constexpr uint8_t kLuwesLegacyFlag0 = 1u << 0;
 inline constexpr uint8_t kLuwesOwnEngine = 1u << 1;
 inline constexpr uint8_t kLuwesPacingTarget = 1u << 2;
 inline constexpr uint8_t kLuwesCapReal = 1u << 3;
+inline constexpr uint8_t kLuwesLowLatency = 1u << 4;
+inline constexpr uint8_t kLuwesPresentModeShift = 5u;
+inline constexpr uint8_t kLuwesPresentModeMask = 3u << kLuwesPresentModeShift;
 inline constexpr int kMinMultiplier = 2;
 inline constexpr int kMaxMultiplier = 4;
 inline constexpr int kMinTargetFps = 30;
 inline constexpr int kMaxTargetFps = 240;
+inline constexpr int kMinBaseCapFps = 20;
+inline constexpr int kMaxBaseCapFps = 120;
+inline constexpr int kMinFloorFps = 15;
+inline constexpr int kMaxFloorFps = 60;
 
 enum class Mode : uint8_t {
     kExtrapolate = 0,  // real frame first, synthetic frames after it
@@ -123,8 +138,21 @@ enum class Mode : uint8_t {
 };
 
 enum class PacingMode : uint8_t {
-    kMultiplier = 0,   // pure frame insertion (2x/3x/4x) without forcing a base-FPS cap
+    kMultiplier = 0,   // frame insertion (2x/3x/4x), optionally with a custom base-FPS cap
     kTargetFps = 1,    // adapt multiplier to reach targetFps (optionally capping real FPS)
+};
+
+enum class LuwesPresentMode : uint8_t {
+    kAuto = 0,
+    kFifo = 1,
+    kMailbox = 2,
+    kFifoRelaxed = 3,
+};
+
+enum class LuwesQuality : uint8_t {
+    kBalanced = 0,
+    kClean = 1,
+    kPerformance = 2,
 };
 
 // Video section v1, 8 bytes; none means neither:
@@ -218,10 +246,15 @@ inline constexpr size_t kPresentCountOffset = 352;
 //   0 u8 state   1 u8 reason   2 u8 api   3 u8 motion source
 //   4 u16 width  6 u16 height  8 u8 multiplier  9 u8 generated  10 u8 mode  11 u8 paced
 //   12 f32 real fps  16 f32 presented fps  20 f32 panel Hz  24 u32 frames generated (total)
-//   28 u8 flags: bit0 generating on the game's scene before its HUD   29..47 0
+//   28 u8 flags: bit0 scene before HUD, bit1 HW optical flow, bit2 native depth active,
+//                bit3 game velocity active, bit4 min-FPS auto-bypassed
+//   29..31 0   32 u32 gpuNs (smoothed Luwes GPU time per real frame)   36..47 0
 inline constexpr size_t kLuwesStatusSize = 48;
 inline constexpr uint8_t kLuwesStatusScene = 1u << 0;
 inline constexpr uint8_t kLuwesStatusHwOpticalFlow = 1u << 1;
+inline constexpr uint8_t kLuwesStatusDepth = 1u << 2;
+inline constexpr uint8_t kLuwesStatusGameVel = 1u << 3;
+inline constexpr uint8_t kLuwesStatusBypassed = 1u << 4;
 
 enum class LuwesState : uint8_t {
     kOff = 0,

@@ -49,6 +49,8 @@ FRESH(kHintFrag, kHintFrag);
 FRESH(kDenseFrag, kDenseFrag);
 FRESH(kSplatComp, kSplatComp);
 FRESH(kOfRefineComp, kOfRefineComp);
+FRESH(kOfRefineComp, kOfRefineQcomComp);
+FRESH(kPyramidFrag, kPyramidQcomFrag);
 
 template <size_t N>
 constexpr Spirv Module(const uint32_t (&code)[N]) {
@@ -117,5 +119,7 @@ const Spirv kHintFragSpirv = Module(spirv::kHintFrag);
 const Spirv kDenseFragSpirv = Module(spirv::kDenseFrag);
 const Spirv kSplatCompSpirv = Module(spirv::kSplatComp);
 const Spirv kOfRefineCompSpirv = Module(spirv::kOfRefineComp);
+const Spirv kOfRefineQcomCompSpirv = Module(spirv::kOfRefineQcomComp);
+const Spirv kPyramidQcomFragSpirv = Module(spirv::kPyramidQcomFrag);
 
 }  // namespace framefx::luwes::shaders

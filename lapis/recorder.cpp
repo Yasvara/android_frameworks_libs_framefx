@@ -2181,15 +2181,31 @@ struct TextCost {
 TextCost gTextCost;
 int64_t nowNs();
 
+struct LapisIndexMinMax {
+    uint32_t low;
+    uint32_t high;
+};
+struct LapisSfntScanResult {
+    uint64_t extent;
+    uint64_t head_offset;
+    bool has_head;
+    bool valid;
+    uint8_t _pad[6];
+};
+extern "C" {
+uint64_t framefx_lapis_hash_bytes(const uint8_t* p, size_t n, uint64_t seed);
+uint64_t framefx_lapis_alih_mix(uint64_t h, uint64_t v);
+uint64_t framefx_lapis_alih_slot(uint32_t atlas, uint64_t key);
+LapisIndexMinMax framefx_lapis_index_minmax(const uint8_t* data, uint32_t index_size, size_t count);
+size_t framefx_lapis_find_font_magic_offsets(const uint8_t* buf, size_t len, uint32_t* out_offsets,
+                                             size_t out_cap);
+uint16_t framefx_lapis_validate_sfnt_header(const uint8_t* head);
+LapisSfntScanResult framefx_lapis_scan_sfnt_records(const uint8_t* records, size_t len,
+                                                    uint16_t count);
+}
+
 uint64_t hashBytes(const uint8_t* p, size_t n, uint64_t h) {
-    for (; n >= 8; n -= 8, p += 8) {
-        uint64_t v;
-        memcpy(&v, p, 8);
-        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
-        h ^= h >> 29;
-    }
-    for (; n > 0; n--, p++) h = (h ^ *p) * 0x100000001B3ull;
-    return h;
+    return framefx_lapis_hash_bytes(p, n, h);
 }
 
 // Survey only, word `atlas`: text as it goes to the GPU. A single-channel texture is kept here as
@@ -2582,8 +2598,7 @@ std::unordered_map<uint64_t, AlihBuilt> gAlihBuilt;  // by the text and the quad
 std::unordered_map<uint64_t, std::pair<AlihAttr, AlihAttr>> gAlihAttrs;  // uv, position, by layout
 
 uint64_t alihMix(uint64_t h, uint64_t v) {
-    h = (h ^ v) * 0x100000001B3ull;
-    return h ^ h >> 29;
+    return framefx_lapis_alih_mix(h, v);
 }
 
 AlihGpu gAlihGpu;
@@ -2602,7 +2617,7 @@ int64_t gAlihSampledAt = 0;
 AlihSample gAlihSample;
 
 uint64_t alihSlot(ImageId atlas, uint64_t key) {
-    return key ^ (uint64_t{atlas} * 0x9E3779B97F4A7C15ull);
+    return framefx_lapis_alih_slot(atlas, key);
 }
 
 bool alihParseTexts(AlihTable* table, const uint8_t* bytes, size_t size, uint32_t count) {
@@ -3114,12 +3129,9 @@ bool alihDraw(VkCommandBuffer cb, Record& r, uint32_t indices, uint32_t instance
         memcpy(&value, indexBytes + size_t{i} * indexSize, indexSize);
         return value;
     };
-    uint32_t low = UINT32_MAX, high = 0;
-    for (uint32_t i = 0; i < indices; i++) {
-        const uint32_t value = indexAt(i);
-        low = std::min(low, value);
-        high = std::max(high, value);
-    }
+    const LapisIndexMinMax mm = framefx_lapis_index_minmax(indexBytes, indexSize, indices);
+    const uint32_t low = mm.low;
+    const uint32_t high = mm.high;
     const uint32_t vertexCount = high - low + 1;
     std::array<const uint8_t*, kMaxVertexBindings> vertices = {};
     std::array<VkDeviceSize, kMaxVertexBindings> strides = {};
@@ -3760,9 +3772,6 @@ void textCostPresent() {
 uint32_t be32(const uint8_t* p) {
     return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
 }
-uint16_t be16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0] << 8 | p[1]);
-}
 
 bool readSelf(uintptr_t at, void* into, size_t size) {
     iovec local = {into, size};
@@ -3774,30 +3783,16 @@ bool readSelf(uintptr_t at, void* into, size_t size) {
 uint64_t fontExtent(uintptr_t base, uint32_t table) {
     uint8_t head[12];
     if (!readSelf(base + table, head, sizeof(head))) return 0;
-    const uint32_t tag = be32(head);
-    if (tag != 0x00010000 && tag != 0x4F54544F && tag != 0x74727565) return 0;
-    const uint16_t count = be16(head + 4);
-    if (count < 4 || count > 64) return 0;
-    uint32_t power = 1;
-    while (power * 2 <= count) power *= 2;
-    if (be16(head + 6) != power * 16 || be16(head + 10) != count * 16 - power * 16) return 0;
+    const uint16_t count = framefx_lapis_validate_sfnt_header(head);
+    if (count == 0) return 0;
     std::vector<uint8_t> records(size_t{count} * 16);
     if (!readSelf(base + table + 12, records.data(), records.size())) return 0;
-    uint64_t extent = 0;
-    bool hasHead = false;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t* r = records.data() + size_t{i} * 16;
-        const uint64_t offset = be32(r + 8);
-        const uint64_t length = be32(r + 12);
-        if (offset + length > (uint64_t{256} << 20)) return 0;
-        extent = std::max(extent, offset + length);
-        if (be32(r) == 0x68656164 && length >= 16) {  // head
-            uint8_t magic[4];
-            if (!readSelf(base + offset + 12, magic, 4) || be32(magic) != 0x5F0F3CF5) return 0;
-            hasHead = true;
-        }
-    }
-    return hasHead ? extent : 0;
+    const LapisSfntScanResult scan =
+            framefx_lapis_scan_sfnt_records(records.data(), records.size(), count);
+    if (!scan.valid || !scan.has_head) return 0;
+    uint8_t magic[4];
+    if (!readSelf(base + scan.head_offset + 12, magic, 4) || be32(magic) != 0x5F0F3CF5) return 0;
+    return scan.extent;
 }
 
 void scanFontsNow() {
@@ -3855,13 +3850,12 @@ void scanFontsNow() {
                 continue;
             }
             scanned += got;
-            for (ssize_t i = 0; i + 12 <= got; i += 4) {
+            std::vector<uint32_t> hits(4096);
+            const size_t hitCount = framefx_lapis_find_font_magic_offsets(
+                    chunk.data(), static_cast<size_t>(got), hits.data(), hits.size());
+            for (size_t hi = 0; hi < hitCount; hi++) {
+                const ssize_t i = static_cast<ssize_t>(hits[hi]);
                 const uint8_t* p = chunk.data() + i;
-                const bool font = p[0] == 0 ? (p[1] == 1 && p[2] == 0 && p[3] == 0)
-                                            : (p[0] == 'O' && p[1] == 'T' && p[2] == 'T' && p[3] == 'O') ||
-                                (p[0] == 't' && p[1] == 'r' && p[2] == 'u' && p[3] == 'e') ||
-                                (p[0] == 't' && p[1] == 't' && p[2] == 'c' && p[3] == 'f');
-                if (!font) continue;
                 const uintptr_t base = at + i;
                 uint64_t extent = 0;
                 if (p[0] == 't' && p[1] == 't') {

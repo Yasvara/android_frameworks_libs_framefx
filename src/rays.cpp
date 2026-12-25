@@ -23,6 +23,7 @@
 
 #include "lapis/recorder.h"
 #include "luwes/shaders.h"
+#include "src/core_ffi.h"
 #include "src/engine.h"
 #include "src/pipeline_set.h"
 
@@ -620,7 +621,7 @@ void endCapture(Device& d, VkCommandBuffer cb, Recording& r) {
 }
 
 uint64_t mixKey(uint64_t h, uint64_t v) {
-    return (h ^ v) * 0x100000001b3ull;
+    return ffx_rays_mix_key(h, v);
 }
 
 // Ring space for `bytes` more in `r`, starting a new chunk when the one held is short.
@@ -641,8 +642,7 @@ bool reserve(Device& d, Recording& r, uint64_t bytes) {
 
 // Vertices transform feedback writes for one draw of `count` vertices or indices.
 uint64_t capturedVertices(Shape shape, uint32_t count, uint32_t instances) {
-    const uint64_t perInstance = shape == kList ? count - count % 3 : count < 3 ? 0 : 3ull * (count - 2);
-    return perInstance * instances;
+    return ffx_rays_captured_vertices(shape == kList, count, instances);
 }
 
 // The alpha test of the draw about to be recorded in `cb`, its uniforms as they stand: 0 it cuts
@@ -1018,13 +1018,11 @@ constexpr VkBuildAccelerationStructureFlagsKHR kTopFlags =
         VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
 
 VkDeviceSize alignUp(VkDeviceSize v, VkDeviceSize a) {
-    return (v + a - 1) / a * a;
+    return ffx_rays_align_up(v, a);
 }
 
 VkDeviceSize powerOfTwoAtLeast(VkDeviceSize v) {
-    VkDeviceSize p = 1;
-    while (p < v) p <<= 1;
-    return p;
+    return ffx_rays_power_of_two_at_least(v);
 }
 
 Sizes sizesFor(Device& d, uint32_t triangleCount) {

@@ -16,6 +16,10 @@
 //   - Outputs RGBA16F: (vx, vy, confidence, disocclusion) by default, or
 //     (vx, vy, gameConf, depthOrder) when kFlagPackForSplat is set.
 
+#ifdef QCOM_BLOCK_MATCH
+#extension GL_QCOM_image_processing2 : require
+#endif
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(BINDING(0, 0)) uniform sampler2D rawFlow;
@@ -26,6 +30,10 @@ layout(BINDING(4, 4)) uniform sampler2D gameVel;
 layout(BINDING(5, 5)) uniform sampler2D prevStage;
 layout(BINDING(6, 6)) uniform sampler2D lumaPrev;
 layout(BINDING(7, 0), rgba16f) writeonly uniform highp image2D outFlow;
+#ifdef QCOM_BLOCK_MATCH
+layout(BINDING(8, 8)) uniform sampler2D lumaCurBm;
+layout(BINDING(9, 9)) uniform sampler2D lumaPrevBm;
+#endif
 
 PARAMS;  // P(0): x pass, y flowScale, z lumaSigma, w depthSigma
          // P(1): x flags, y spatialSigma, z fbThreshPx, w gameVelKind
@@ -214,6 +222,30 @@ void main() {
         vec2 vRefined = sanitizeFlow(sumV / sumW, frameSize);
 
         float errOfe = photoError(uv, vRefined);
+#ifdef QCOM_BLOCK_MATCH
+        // Adreno TP hardware 3x3 window block match on 4x4 half-res blocks (8x8 full-res),
+        // gated to high-error edge/disocclusion blocks so smooth areas pay zero TP cost.
+        if (errOfe > 0.035) {
+            ivec2 lumaSz = textureSize(lumaCur, 0);
+            int blkPx = max(int(round(P(3).z)), 4);
+            int bmSz = 4;
+            int pad = max((blkPx - bmSz) / 2, 0);
+            ivec2 targetCoord = clamp(p * blkPx + pad, ivec2(0), max(lumaSz - bmSz, ivec2(0)));
+            ivec2 seedHalf = ivec2(round(vRefined * 0.5));
+            ivec2 refCoord = clamp(targetCoord + seedHalf, ivec2(0), max(lumaSz - bmSz, ivec2(0)));
+            vec4 bm = textureBlockMatchWindowSADQCOM(lumaCurBm, targetCoord, lumaPrevBm, refCoord,
+                                                     uvec2(bmSz, bmSz));
+            float hwSad = clamp(bm.x, 0.0, 1.0);
+            vec2 bmVec = sanitizeFlow((vec2(refCoord - targetCoord) + bm.yz) * 2.0, frameSize);
+            if (hwSad < errOfe * 0.88 && length(bmVec - vRefined) <= float(blkPx) * 2.0) {
+                float wBm = clamp((errOfe - hwSad) * 6.0, 0.25, 0.85);
+                vRefined = sanitizeFlow(mix(vRefined, bmVec, wBm), frameSize);
+                errOfe = min(errOfe, hwSad);
+            } else {
+                errOfe = mix(errOfe, hwSad, 0.5);
+            }
+        }
+#endif
         float confOfe = clamp(1.0 - max(0.0, errOfe - 0.015) * 5.0, 0.0, 1.0) *
                         clamp(1.0 - max(0.0, medDev - adaptiveOut * 0.5) / adaptiveOut, 0.35, 1.0);
         float gameUsed = 0.0;
@@ -318,7 +350,7 @@ void main() {
     float divDisocc = clamp((divB - 2.5) / 8.0, 0.0, 1.0);
     float peDisocc = clamp((bestPe - 0.06) * 4.5, 0.0, 1.0);
 
-    float disocc = 0.0;
+    float disocc = max(peDisocc, divDisocc);
     if (useBwd) {
         vec2 prevUv = uv + bestV / frameSize;
         if (any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0)))) {
@@ -329,23 +361,68 @@ void main() {
             float fbErr = length(bestV + vBwd);
             float thresh = max(P(1).z, 1.0);
             float fbDisocc = clamp((fbErr - thresh * 0.5) / thresh, 0.0, 1.0);
-            disocc = max(fbDisocc, max(peDisocc, divDisocc));
-            bestConf *= (1.0 - 0.65 * disocc);
+            disocc = max(disocc, fbDisocc);
+            bestConf *= (1.0 - 0.65 * fbDisocc);
         }
-    } else if (useDepth) {
+    }
+    if (useDepth) {
         vec2 prevUv = uv + bestV / frameSize;
         float depthDisocc = 0.0;
         if (any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0)))) {
             depthDisocc = 1.0;
-        } else if (depthOrderAt(prevUv) < bestDepth - 0.01) {
-            depthDisocc = 1.0;
+        } else {
+            // If the warped source pixel sits significantly nearer than this pixel, this pixel
+            // was occluded by foreground geometry in the previous frame.
+            float dGap = bestDepth - depthOrderAt(prevUv);
+            depthDisocc = clamp((dGap - 0.008) / 0.025, 0.0, 1.0);
         }
-        disocc = max(depthDisocc, divDisocc);
-    } else {
-        disocc = max(peDisocc, divDisocc);
+        disocc = max(disocc, depthDisocc);
     }
 
     if (dilated) bestConf = max(bestConf, 0.15);
+
+    // 5-tap cross spatial smoothing of (confidence, disocclusion) to suppress per-block edge flicker.
+    if (!hasFlag(kFlagPackForSplat)) {
+        float sumConf = clamp(bestConf, 0.0, 1.0) * 0.40;
+        float sumDisocc = clamp(disocc, 0.0, 1.0) * 0.40;
+        ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int i = 0; i < 4; i++) {
+            ivec2 q = clamp(p + offs[i], ivec2(0), lim);
+            vec4 ns = texelFetch(prevStage, q, 0);
+            vec2 nV = sanitizeFlow(ns.xy, frameSize);
+            vec2 nUv = (vec2(q) + 0.5) / vec2(size);
+            float nPe = photoErrorFast(nUv, lumaAtUv(lumaCur, nUv), nV);
+            float nDis = clamp((nPe - 0.06) * 4.5, 0.0, 1.0);
+            float nConf = clamp(ns.z, 0.0, 1.0);
+            vec2 nPrevUv = nUv + nV / frameSize;
+            bool nOob = any(lessThan(nPrevUv, vec2(0.0))) || any(greaterThan(nPrevUv, vec2(1.0)));
+            if (useBwd) {
+                if (nOob) {
+                    nDis = 1.0;
+                    nConf *= 0.25;
+                } else {
+                    vec2 nBwd = bwdFlowSample(nPrevUv, frameSize);
+                    float nFb = length(nV + nBwd);
+                    float thresh = max(P(1).z, 1.0);
+                    float nFbDis = clamp((nFb - thresh * 0.5) / thresh, 0.0, 1.0);
+                    nDis = max(nDis, nFbDis);
+                    nConf *= (1.0 - 0.65 * nFbDis);
+                }
+            }
+            if (useDepth) {
+                if (nOob) {
+                    nDis = 1.0;
+                } else {
+                    float nGap = depthOrderAt(nUv) - depthOrderAt(nPrevUv);
+                    nDis = max(nDis, clamp((nGap - 0.008) / 0.025, 0.0, 1.0));
+                }
+            }
+            sumConf += nConf * 0.15;
+            sumDisocc += nDis * 0.15;
+        }
+        bestConf = sumConf;
+        disocc = sumDisocc;
+    }
 
     if (hasFlag(kFlagPackForSplat)) {
         imageStore(outFlow, p, vec4(bestV, bestGame, bestDepth));

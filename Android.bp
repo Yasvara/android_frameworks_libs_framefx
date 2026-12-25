@@ -70,6 +70,26 @@ genrule {
     cmd: "bash $(location tools/embed_shaders.sh) $(out) framefx::kelir::source $(in)",
 }
 
+// Core control logic in Rust: channel codec, Luwes pacer, target lifecycle & dynamic governor,
+// texture sampler overrides (C ABI in src/core_ffi.h, zero-alloc no_std).
+rust_ffi_static {
+    name: "libframefx_core_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "framefx_core_rs",
+    srcs: ["src/rust/src/lib.rs"],
+    edition: "2021",
+    host_supported: true,
+    vendor_available: false,
+}
+
+rust_test_host {
+    name: "framefx_core_rs_test",
+    crate_name: "framefx_core_rs_test",
+    srcs: ["src/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
 // Lapis's classifier and tracker (C ABI in lapis/rust/src/ffi.rs, bridged by lapis/classifier.cpp).
 rust_ffi_static {
     name: "liblapis_rs",
@@ -195,6 +215,7 @@ cc_library_static {
     ],
     export_generated_headers: ["framefx_kelir_shader_sources"],
     whole_static_libs: [
+        "libframefx_core_rs",
         "libkelir_rs",
         "liblapis_rs",
         "libframefx_video_rs",
@@ -393,6 +414,7 @@ cc_test {
         "libGLESv3",
         "libbase",
         "libbinder",
+        "libcutils",
         "libgui",
         "liblog",
         "libmediandk",

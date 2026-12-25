@@ -5,44 +5,43 @@
 
 #include "src/texture.h"
 
-#include <GLES2/gl2.h>
-
-#include <algorithm>
+#include "src/core_ffi.h"
 
 namespace framefx::texture {
 
 bool Override(const TextureSettings& s, const Limits& l, VkSamplerCreateInfo* info) {
-    if (!s.on() || info->pNext != nullptr || info->flags != 0 || info->unnormalizedCoordinates ||
-        info->compareEnable || info->magFilter != VK_FILTER_LINEAR ||
-        info->minFilter != VK_FILTER_LINEAR || info->maxLod <= 0.0f) {
-        return false;
-    }
-    const bool af = s.anisotropy > 1 && l.anisotropy;
-    if (!af && s.lodBiasEighths == 0) return false;
-    if (af) {
-        const float asked = info->anisotropyEnable ? info->maxAnisotropy : 1.0f;
-        info->anisotropyEnable = VK_TRUE;
-        info->maxAnisotropy = std::max(asked, std::min(static_cast<float>(s.anisotropy),
-                                                       l.maxAnisotropy));
-        info->mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    }
-    if (s.lodBiasEighths != 0) {
-        info->mipLodBias = std::clamp(info->mipLodBias + s.lodBiasEighths / 8.0f, -l.maxLodBias,
-                                      l.maxLodBias);
-    }
+    if (info == nullptr) return false;
+    FfxTextureSettings fs{s.anisotropy, s.lodBiasEighths, s.shadingRate, s.shadingAdaptive};
+    FfxTextureLimits fl{l.anisotropy, l.maxAnisotropy, l.maxLodBias};
+    FfxVkSamplerFields fi{
+            info->pNext != nullptr,
+            info->flags,
+            info->unnormalizedCoordinates != VK_FALSE,
+            info->compareEnable != VK_FALSE,
+            static_cast<uint32_t>(info->magFilter),
+            static_cast<uint32_t>(info->minFilter),
+            static_cast<uint32_t>(info->mipmapMode),
+            info->maxLod,
+            info->anisotropyEnable != VK_FALSE,
+            info->maxAnisotropy,
+            info->mipLodBias,
+    };
+    if (!ffx_texture_override_vk(&fs, &fl, &fi)) return false;
+    info->anisotropyEnable = fi.anisotropy_enable ? VK_TRUE : VK_FALSE;
+    info->maxAnisotropy = fi.max_anisotropy;
+    info->mipmapMode = static_cast<VkSamplerMipmapMode>(fi.mipmap_mode);
+    info->mipLodBias = fi.mip_lod_bias;
     return true;
 }
 
 bool OverrideGl(const TextureSettings& s, float maxAnisotropy, int minFilter, GlFilter* out) {
-    if (!s.on() || (minFilter != GL_LINEAR_MIPMAP_LINEAR && minFilter != GL_LINEAR_MIPMAP_NEAREST)) {
-        return false;
-    }
-    const bool af = s.anisotropy > 1 && maxAnisotropy > 1.0f;
-    if (!af && s.lodBiasEighths == 0) return false;
-    out->minFilter = af ? GL_LINEAR_MIPMAP_LINEAR : minFilter;
-    out->anisotropy = af ? std::min(static_cast<float>(s.anisotropy), maxAnisotropy) : 0.0f;
-    // QCOM_texture_lod_bias takes the same range as GLES's own sampler LOD.
-    out->lodBias = std::clamp(s.lodBiasEighths / 8.0f, -4.0f, 4.0f);
+    if (out == nullptr) return false;
+    FfxTextureSettings fs{s.anisotropy, s.lodBiasEighths, s.shadingRate, s.shadingAdaptive};
+    FfxGlFilter fg{};
+    if (!ffx_texture_override_gl(&fs, maxAnisotropy, minFilter, &fg)) return false;
+    out->minFilter = fg.min_filter;
+    out->anisotropy = fg.anisotropy;
+    out->lodBias = fg.lod_bias;
     return true;
 }
 

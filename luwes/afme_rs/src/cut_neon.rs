@@ -9,10 +9,13 @@
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::{
     vabdq_f32, vabdq_u8, vaddq_f32, vaddq_u32, vaddvq_f32, vaddvq_u32, vandq_u32, vandq_u8,
-    vbslq_u32, vceqq_u32, vcgtq_f32, vcgtq_u8, vdupq_n_f32, vdupq_n_u32, vdupq_n_u8, vld1q_u8,
-    vld2q_f32, vld4_u16, vmovl_u16, vorrq_u32, vpadalq_u16, vpaddlq_u8, vreinterpretq_f32_u32,
-    vshlq_n_u32, vshrq_n_u32,
+    vcgtq_f32, vcgtq_u8, vdupq_n_f32, vdupq_n_u32, vdupq_n_u8, vld1q_u8, vld2q_f32, vld4_u16,
+    vpadalq_u16, vpaddlq_u8, vreinterpretq_f32_u32,
 };
+#[cfg(all(target_arch = "aarch64", target_feature = "fp16"))]
+use core::arch::aarch64::{float32x4_t, vcltq_u32, vreinterpretq_u32_f32};
+#[cfg(all(target_arch = "aarch64", not(target_feature = "fp16")))]
+use core::arch::aarch64::{vbslq_u32, vceqq_u32, vmovl_u16, vorrq_u32, vshlq_n_u32, vshrq_n_u32};
 
 pub const K_CUT_MEAN: f32 = 0.14;
 pub const K_CUT_HIGH_ERR: f32 = 0.22;
@@ -92,13 +95,23 @@ unsafe fn eval_cut_fp16_neon(raw_rgba16f: &[u16], count: usize) -> (f32, f32, bo
     let mut high_v = vdupq_n_u32(0);
     let zero_f = vdupq_n_f32(0.0);
     let thresh_f = vdupq_n_f32(K_CUT_HIGH_ERR);
-    let mask_exp = vdupq_n_u32(0x1f);
-    let mask_mant = vdupq_n_u32(0x03ff);
-    let exp_bias = vdupq_n_u32(112);
-    let exp_inf = vdupq_n_u32(31);
-    let sign_mask = vdupq_n_u32(0x8000);
-    let zero_u = vdupq_n_u32(0);
     let one_u = vdupq_n_u32(1);
+    #[cfg(target_feature = "fp16")]
+    let abs_mask = vdupq_n_u32(0x7fff_ffff);
+    #[cfg(target_feature = "fp16")]
+    let inf_bits = vdupq_n_u32(0x7f80_0000);
+    #[cfg(not(target_feature = "fp16"))]
+    let mask_exp = vdupq_n_u32(0x1f);
+    #[cfg(not(target_feature = "fp16"))]
+    let mask_mant = vdupq_n_u32(0x03ff);
+    #[cfg(not(target_feature = "fp16"))]
+    let exp_bias = vdupq_n_u32(112);
+    #[cfg(not(target_feature = "fp16"))]
+    let exp_inf = vdupq_n_u32(31);
+    #[cfg(not(target_feature = "fp16"))]
+    let sign_mask = vdupq_n_u32(0x8000);
+    #[cfg(not(target_feature = "fp16"))]
+    let zero_u = vdupq_n_u32(0);
 
     let mut i = 0usize;
     let ptr = raw_rgba16f.as_ptr();
@@ -106,18 +119,34 @@ unsafe fn eval_cut_fp16_neon(raw_rgba16f: &[u16], count: usize) -> (f32, f32, bo
         // SAFETY: `i + 4 <= n <= raw_rgba16f.len() / 4`, so `4 * 4 = 16` u16s are in bounds.
         unsafe {
             let rgba = vld4_u16(ptr.add(i * 4));
-            let b32 = vmovl_u16(rgba.2);
-            let exp = vandq_u32(vshrq_n_u32::<10>(b32), mask_exp);
-            let mant = vandq_u32(b32, mask_mant);
-            let is_neg = vandq_u32(b32, sign_mask);
-            let is_zero_or_sub = vceqq_u32(exp, zero_u);
-            let is_inf_or_nan = vceqq_u32(exp, exp_inf);
-            let bad = vorrq_u32(vorrq_u32(is_zero_or_sub, is_inf_or_nan), vceqq_u32(is_neg, sign_mask));
-            let normal = vorrq_u32(vshlq_n_u32::<23>(vaddq_u32(exp, exp_bias)), vshlq_n_u32::<13>(mant));
-            let clean_u = vbslq_u32(bad, zero_u, normal);
-            let e = vreinterpretq_f32_u32(clean_u);
-            let pos_e = vbslq_u32(vcgtq_f32(e, zero_f), clean_u, zero_u);
-            let ef = vreinterpretq_f32_u32(pos_e);
+            #[cfg(target_feature = "fp16")]
+            let ef = {
+                let e: float32x4_t;
+                core::arch::asm!(
+                    "fcvtl {out:v}.4s, {inp:v}.4h",
+                    inp = in(vreg) rgba.2,
+                    out = lateout(vreg) e,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                let eu = vreinterpretq_u32_f32(e);
+                let valid = vandq_u32(vcgtq_f32(e, zero_f), vcltq_u32(vandq_u32(eu, abs_mask), inf_bits));
+                vreinterpretq_f32_u32(vandq_u32(eu, valid))
+            };
+            #[cfg(not(target_feature = "fp16"))]
+            let ef = {
+                let b32 = vmovl_u16(rgba.2);
+                let exp = vandq_u32(vshrq_n_u32::<10>(b32), mask_exp);
+                let mant = vandq_u32(b32, mask_mant);
+                let is_neg = vandq_u32(b32, sign_mask);
+                let is_zero_or_sub = vceqq_u32(exp, zero_u);
+                let is_inf_or_nan = vceqq_u32(exp, exp_inf);
+                let bad = vorrq_u32(vorrq_u32(is_zero_or_sub, is_inf_or_nan), vceqq_u32(is_neg, sign_mask));
+                let normal = vorrq_u32(vshlq_n_u32::<23>(vaddq_u32(exp, exp_bias)), vshlq_n_u32::<13>(mant));
+                let clean_u = vbslq_u32(bad, zero_u, normal);
+                let e = vreinterpretq_f32_u32(clean_u);
+                let pos_e = vbslq_u32(vcgtq_f32(e, zero_f), clean_u, zero_u);
+                vreinterpretq_f32_u32(pos_e)
+            };
             sum_v = vaddq_f32(sum_v, ef);
             let gt = vcgtq_f32(ef, thresh_f);
             high_v = vaddq_u32(high_v, vandq_u32(gt, one_u));

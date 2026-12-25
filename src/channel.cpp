@@ -5,296 +5,217 @@
 
 #include "channel.h"
 
-#include <algorithm>
-#include <atomic>
 #include <cstring>
 
+#include "core_ffi.h"
+
 namespace framefx {
-namespace {
-
-void putU16(uint8_t* p, uint16_t v) {
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
-}
-
-void putU32(uint8_t* p, uint32_t v) {
-    for (int i = 0; i < 4; i++) p[i] = static_cast<uint8_t>(v >> (8 * i));
-}
-
-void putF32(uint8_t* p, float v) {
-    uint32_t bits;
-    memcpy(&bits, &v, sizeof(bits));
-    putU32(p, bits);
-}
-
-uint32_t* sequenceWord(uint8_t* base) {
-    return reinterpret_cast<uint32_t*>(base + kSequenceOffset);
-}
-
-}  // namespace
 
 bool DecodeChannel(const uint8_t* r, Sections* out) {
-    if (ReadU32(r) != kChannelMagic || ReadU16(r + 4) != kChannelVersion ||
-        ReadU16(r + 6) != kChannelSize) {
-        return false;
-    }
-    const uint32_t sequence = ReadU32(r + kSequenceOffset);
-    const uint8_t count = r[12];
-    if ((sequence & 1u) != 0 || count > kMaxSections || r[13] != 0 || ReadU16(r + 14) != 0) {
-        return false;
-    }
+    if (r == nullptr || out == nullptr) return false;
+    FfxDecodedChannel dec{};
+    if (!ffx_decode_channel(r, &dec)) return false;
     Sections s;
-    s.sequence = sequence;
-    uint32_t seen = 0;
-    size_t starts[kMaxSections] = {};
-    size_t ends[kMaxSections] = {};
-    for (int i = 0; i < count; i++) {
-        const uint8_t* e = r + kSectionTableOffset + 8 * i;
-        const uint8_t id = e[0];
-        const size_t offset = ReadU16(e + 2);
-        const size_t length = ReadU16(e + 4);
-        if (id == 0 || id > 31 || e[1] != 0 || ReadU16(e + 6) != 0) return false;
-        if ((seen & (1u << id)) != 0) return false;
-        if (offset < kSectionDataOffset || length == 0 || offset + length > kChannelSize) {
-            return false;
-        }
-        for (int j = 0; j < i; j++) {
-            if (offset < ends[j] && starts[j] < offset + length) return false;
-        }
-        seen |= 1u << id;
-        starts[i] = offset;
-        ends[i] = offset + length;
-        if (id == kSectionLuwes) {
-            s.luwes = r + offset;
-            s.luwesLength = length;
-        } else if (id == kSectionKelir) {
-            s.kelir = r + offset;
-            s.kelirLength = length;
-        } else if (id == kSectionLapis) {
-            s.lapis = r + offset;
-            s.lapisLength = length;
-        } else if (id == kSectionUpscale) {
-            s.upscale = r + offset;
-            s.upscaleLength = length;
-        } else if (id == kSectionTexture) {
-            s.texture = r + offset;
-            s.textureLength = length;
-        } else if (id == kSectionVideoKelir) {
-            s.videoKelir = r + offset;
-            s.videoKelirLength = length;
-        } else if (id == kSectionVideo) {
-            s.video = r + offset;
-            s.videoLength = length;
-        }
+    s.sequence = dec.sequence;
+    if (dec.luwes.length > 0) {
+        s.luwes = r + dec.luwes.offset;
+        s.luwesLength = dec.luwes.length;
+    }
+    if (dec.kelir.length > 0) {
+        s.kelir = r + dec.kelir.offset;
+        s.kelirLength = dec.kelir.length;
+    }
+    if (dec.lapis.length > 0) {
+        s.lapis = r + dec.lapis.offset;
+        s.lapisLength = dec.lapis.length;
+    }
+    if (dec.upscale.length > 0) {
+        s.upscale = r + dec.upscale.offset;
+        s.upscaleLength = dec.upscale.length;
+    }
+    if (dec.texture.length > 0) {
+        s.texture = r + dec.texture.offset;
+        s.textureLength = dec.texture.length;
+    }
+    if (dec.video_kelir.length > 0) {
+        s.videoKelir = r + dec.video_kelir.offset;
+        s.videoKelirLength = dec.video_kelir.length;
+    }
+    if (dec.video.length > 0) {
+        s.video = r + dec.video.offset;
+        s.videoLength = dec.video.length;
     }
     *out = s;
     return true;
 }
 
 bool SnapshotChannel(const uint8_t* shared, uint8_t* out) {
-    const auto* word = reinterpret_cast<const uint32_t*>(shared + kSequenceOffset);
-    for (int attempt = 0; attempt < 4; attempt++) {
-        const uint32_t before = __atomic_load_n(word, __ATOMIC_ACQUIRE);
-        if ((before & 1u) != 0) continue;
-        memcpy(out, shared, kChannelSize);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (__atomic_load_n(word, __ATOMIC_RELAXED) == before) {
-            putU32(out + kSequenceOffset, before);
-            return true;
-        }
-    }
-    return false;
+    return ffx_snapshot_channel(shared, out);
 }
 
 bool DecodeLuwes(const uint8_t* d, size_t length, LuwesSettings* out) {
-    if (d == nullptr || length != kLuwesSectionSize) return false;
-    const uint8_t multiplier = d[1];
-    const uint8_t flags = d[3];
-    const uint8_t targetFps = d[4];
-    constexpr uint8_t kKnownFlags =
-            kLuwesHudProtection | kLuwesOwnEngine | kLuwesPacingTarget | kLuwesCapReal;
-    if (d[0] != kLuwesMajor || d[2] > static_cast<uint8_t>(Mode::kDynamic) ||
-        (flags & ~kKnownFlags) != 0 || d[5] != 0 || d[6] != 0 || d[7] != 0) {
-        return false;
-    }
-    const bool targetMode = (flags & kLuwesPacingTarget) != 0;
-    if (targetMode) {
-        if (multiplier != 0 || targetFps < kMinTargetFps || targetFps > kMaxTargetFps) {
-            return false;
-        }
-    } else {
-        if ((flags & kLuwesCapReal) != 0 || targetFps != 0 ||
-            (multiplier != 0 && (multiplier < kMinMultiplier || multiplier > kMaxMultiplier))) {
-            return false;
-        }
-    }
-    out->multiplier = multiplier;
-    out->mode = static_cast<Mode>(d[2]);
-    out->hudProtection = (flags & kLuwesHudProtection) != 0;
-    out->ownEngine = (flags & kLuwesOwnEngine) != 0;
-    out->pacing = targetMode ? PacingMode::kTargetFps : PacingMode::kMultiplier;
-    out->targetFps = targetMode ? targetFps : 0;
-    out->capReal = targetMode && (flags & kLuwesCapReal) != 0;
+    if (out == nullptr) return false;
+    FfxLuwesSettings v{};
+    if (!ffx_decode_luwes(d, length, &v)) return false;
+    out->multiplier = v.multiplier;
+    out->mode = static_cast<Mode>(v.mode);
+    out->ownEngine = v.own_engine;
+    out->pacing = static_cast<PacingMode>(v.pacing);
+    out->targetFps = v.target_fps;
+    out->capReal = v.cap_real;
+    out->lowLatency = v.low_latency;
+    out->presentMode = static_cast<LuwesPresentMode>(v.present_mode);
+    out->minFps = v.min_fps;
+    out->quality = static_cast<LuwesQuality>(v.quality);
+    out->surfaceHz = v.surface_hz;
     return true;
 }
 
 bool DecodeLapis(const uint8_t* d, size_t length, LapisSettings* out) {
-    if (d == nullptr || length != kLapisSectionSize || d[0] != kLapisMajor ||
-        d[1] > static_cast<uint8_t>(LapisMode::kAuto) || (d[2] & ~(kLapisHideHud | kLapisTextTap | kLapisWholeScreen | kLapisSoundTap | kLapisSoundPatch)) != 0 ||
-        d[3] != 0) {
-        return false;
-    }
-    out->mode = static_cast<LapisMode>(d[1]);
-    out->hideHud = (d[2] & kLapisHideHud) != 0;
-    out->textTap = (d[2] & kLapisTextTap) != 0;
-    out->wholeScreen = (d[2] & kLapisWholeScreen) != 0;
-    out->soundTap = (d[2] & kLapisSoundTap) != 0;
-    out->soundPatch = out->soundTap && (d[2] & kLapisSoundPatch) != 0;
+    if (out == nullptr) return false;
+    FfxLapisSettings v{};
+    if (!ffx_decode_lapis(d, length, &v)) return false;
+    out->mode = static_cast<LapisMode>(v.mode);
+    out->hideHud = v.hide_hud;
+    out->textTap = v.text_tap;
+    out->wholeScreen = v.whole_screen;
+    out->soundTap = v.sound_tap;
+    out->soundPatch = v.sound_patch;
     return true;
 }
 
 bool DecodeUpscale(const uint8_t* d, size_t length, UpscaleSettings* out) {
-    if (d == nullptr || length != kUpscaleSectionSize || d[0] != kUpscaleMajor ||
-        d[1] > static_cast<uint8_t>(UpscaleMode::kAuto) ||
-        d[2] > static_cast<uint8_t>(UpscaleFilter::kSpatial)) {
-        return false;
-    }
-    out->mode = static_cast<UpscaleMode>(d[1]);
-    out->method = static_cast<UpscaleFilter>(d[2]);
-    out->sharpness = d[3];
-    out->written = true;
+    if (out == nullptr) return false;
+    FfxUpscaleSettings v{};
+    if (!ffx_decode_upscale(d, length, &v)) return false;
+    out->mode = static_cast<UpscaleMode>(v.mode);
+    out->method = static_cast<UpscaleFilter>(v.method);
+    out->sharpness = v.sharpness;
+    out->written = v.written;
     return true;
 }
 
 bool DecodeTexture(const uint8_t* d, size_t length, TextureSettings* out) {
-    if (d == nullptr || length != kTextureSectionSize || d[0] != kTextureMajor ||
-        (d[3] & ~(kShadingRateMask | kShadingAdaptive)) != 0 ||
-        ((d[3] & kShadingAdaptive) != 0 && (d[3] & kShadingRateMask) == 0)) {
-        return false;
-    }
-    const int anisotropy = d[1];
-    const int bias = static_cast<int8_t>(d[2]);
-    if ((anisotropy != 0 && anisotropy != 2 && anisotropy != 4 && anisotropy != 8 &&
-         anisotropy != 16) ||
-        bias < kMinLodBiasEighths || bias > 0) {
-        return false;
-    }
-    out->anisotropy = anisotropy;
-    out->lodBiasEighths = bias;
-    out->shadingRate = d[3] & kShadingRateMask;
-    out->shadingAdaptive = (d[3] & kShadingAdaptive) != 0;
+    if (out == nullptr) return false;
+    FfxTextureSettings v{};
+    if (!ffx_decode_texture(d, length, &v)) return false;
+    out->anisotropy = v.anisotropy;
+    out->lodBiasEighths = v.lod_bias_eighths;
+    out->shadingRate = v.shading_rate;
+    out->shadingAdaptive = v.shading_adaptive;
     return true;
 }
 
 bool DecodeVideo(const uint8_t* d, size_t length, VideoSettings* out) {
-    if (d == nullptr || length != kVideoSectionSize || d[0] != kVideoMajor ||
-        (d[1] != 0 && d[1] < kMinVideoHz) || (d[2] & ~(kVideoUpscale | kVideoAfme)) != 0) {
-        return false;
-    }
-    out->motionHz = d[1];
-    out->upscale = (d[2] & kVideoUpscale) != 0;
-    // Keep kVideoAfme accepted on the wire for Pentas ABI compatibility, mapped to own motion.
-    out->afme = false;
-    out->smoothness = static_cast<float>(d[3]) / 255.0f;
-    out->displayLong = ReadU16(d + 4);
-    out->displayShort = ReadU16(d + 6);
+    if (out == nullptr) return false;
+    FfxVideoSettings v{};
+    if (!ffx_decode_video(d, length, &v)) return false;
+    out->motionHz = v.motion_hz;
+    out->upscale = v.upscale;
+    out->afme = v.afme;
+    out->smoothness = v.smoothness;
+    out->displayLong = v.display_long;
+    out->displayShort = v.display_short;
     return true;
 }
 
 void EncodeUpscaleStatus(const UpscaleStatus& s, uint8_t* out) {
-    memset(out, 0, kUpscaleStatusSize);
-    out[0] = static_cast<uint8_t>(s.state);
-    out[1] = static_cast<uint8_t>(s.reason);
-    putU16(out + 2, s.realFramesPer10s);
-    putU16(out + 4, s.sceneWidth);
-    putU16(out + 6, s.sceneHeight);
-    putU16(out + 8, s.width);
-    putU16(out + 10, s.height);
-    putU32(out + 12, s.gpuNs);
-    out[16] = static_cast<uint8_t>(s.method);
-    putU16(out + 18, s.drawnWidth);
-    putU16(out + 20, s.drawnHeight);
+    FfxUpscaleStatus f{};
+    f.state = static_cast<uint8_t>(s.state);
+    f.reason = static_cast<uint8_t>(s.reason);
+    f.method = static_cast<uint8_t>(s.method);
+    f.real_frames_per_10s = s.realFramesPer10s;
+    f.scene_width = s.sceneWidth;
+    f.scene_height = s.sceneHeight;
+    f.width = s.width;
+    f.height = s.height;
+    f.drawn_width = s.drawnWidth;
+    f.drawn_height = s.drawnHeight;
+    f.gpu_ns = s.gpuNs;
+    ffx_encode_upscale_status(&f, out);
 }
 
 void EncodeLapisStatus(const LapisStatus& s, uint8_t* out) {
-    memset(out, 0, kLapisStatusSize);
-    out[0] = static_cast<uint8_t>(s.state);
-    out[1] = s.tier;
-    out[2] = s.roles;
-    out[3] = s.miss;
-    putU16(out + 4, s.sceneWidth);
-    putU16(out + 6, s.sceneHeight);
+    FfxLapisStatus f{};
+    f.state = static_cast<uint8_t>(s.state);
+    f.tier = s.tier;
+    f.roles = s.roles;
+    f.miss = s.miss;
+    f.scene_width = s.sceneWidth;
+    f.scene_height = s.sceneHeight;
+    ffx_encode_lapis_status(&f, out);
 }
 
 void EncodeLuwesStatus(const LuwesStatus& s, uint8_t* out) {
-    memset(out, 0, kLuwesStatusSize);
-    out[0] = static_cast<uint8_t>(s.state);
-    out[1] = static_cast<uint8_t>(s.reason);
-    out[2] = static_cast<uint8_t>(s.api);
-    out[3] = static_cast<uint8_t>(s.source);
-    putU16(out + 4, s.width);
-    putU16(out + 6, s.height);
-    out[8] = s.multiplier;
-    out[9] = s.generated;
-    out[10] = static_cast<uint8_t>(s.mode);
-    out[11] = s.paced ? 1 : 0;
-    putF32(out + 12, s.realFps);
-    putF32(out + 16, s.presentedFps);
-    putF32(out + 20, s.panelHz);
-    putU32(out + 24, s.framesGenerated);
-    out[28] = (s.scene ? kLuwesStatusScene : 0) |
-              (s.hwOpticalFlow ? kLuwesStatusHwOpticalFlow : 0);
+    FfxLuwesStatus f{};
+    f.state = static_cast<uint8_t>(s.state);
+    f.reason = static_cast<uint8_t>(s.reason);
+    f.api = static_cast<uint8_t>(s.api);
+    f.source = static_cast<uint8_t>(s.source);
+    f.multiplier = s.multiplier;
+    f.generated = s.generated;
+    f.mode = static_cast<uint8_t>(s.mode);
+    f.paced = s.paced;
+    f.scene = s.scene;
+    f.hw_optical_flow = s.hwOpticalFlow;
+    f.depth_active = s.depthActive;
+    f.game_vel_active = s.gameVelActive;
+    f.bypassed = s.bypassed;
+    f.width = s.width;
+    f.height = s.height;
+    f.real_fps = s.realFps;
+    f.presented_fps = s.presentedFps;
+    f.panel_hz = s.panelHz;
+    f.frames_generated = s.framesGenerated;
+    f.gpu_ns = s.gpuNs;
+    ffx_encode_luwes_status(&f, out);
 }
 
 void EncodeKelirStatus(const KelirStatus& s, uint8_t* out) {
-    memset(out, 0, kKelirStatusSize);
-    out[0] = static_cast<uint8_t>(s.state);
-    out[1] = static_cast<uint8_t>(s.reason);
-    out[2] = static_cast<uint8_t>(s.api);
-    out[3] = static_cast<uint8_t>(s.format);
-    putU16(out + 4, s.width);
-    putU16(out + 6, s.height);
-    out[8] = s.rotation;
-    out[9] = static_cast<uint8_t>(s.path);
-    out[10] = static_cast<uint8_t>(s.reject);
-    putU32(out + 12, s.appliedRevision);
-    putU32(out + 16, s.rejectedRevision);
-    putU32(out + 20, s.gpuNs);
-    putU32(out + 24, static_cast<uint32_t>(s.signature));
-    putU32(out + 28, static_cast<uint32_t>(s.signature >> 32));
-    memcpy(out + 32, s.swatch, sizeof(s.swatch));
-    memcpy(out + 56, s.curves, sizeof(s.curves));
+    FfxKelirStatus f{};
+    f.state = static_cast<uint8_t>(s.state);
+    f.reason = static_cast<uint8_t>(s.reason);
+    f.api = static_cast<uint8_t>(s.api);
+    f.format = static_cast<uint8_t>(s.format);
+    f.rotation = s.rotation;
+    f.path = static_cast<uint8_t>(s.path);
+    f.reject = static_cast<uint8_t>(s.reject);
+    f.width = s.width;
+    f.height = s.height;
+    f.applied_revision = s.appliedRevision;
+    f.rejected_revision = s.rejectedRevision;
+    f.gpu_ns = s.gpuNs;
+    f.signature = s.signature;
+    memcpy(f.swatch, s.swatch, sizeof(f.swatch));
+    memcpy(f.curves, s.curves, sizeof(f.curves));
+    ffx_encode_kelir_status(&f, out);
 }
 
 void EncodeVideoStatus(const VideoStatus& s, uint8_t* out) {
-    memset(out, 0, kVideoStatusSize);
-    out[0] = static_cast<uint8_t>(s.state);
-    out[1] = static_cast<uint8_t>(s.reason);
-    putU16(out + 4, s.sourceWidth);
-    putU16(out + 6, s.sourceHeight);
-    putU16(out + 8, s.width);
-    putU16(out + 10, s.height);
-    putF32(out + 12, s.fps);
-    putU32(out + 16, s.gpuNs);
-    putU32(out + 20, s.frames);
-    putU32(out + 24, s.dropped);
-    putU32(out + 28, s.appliedRevision);
-    putF32(out + 32, s.presentedFps);
-    putU32(out + 36, s.generated);
-    putU16(out + 40, static_cast<uint16_t>(std::min<uint32_t>(s.delayUs / 100, 0xffff)));
-    out[42] = (s.upscaled ? kVideoStatusUpscaled : 0) | (s.superres ? kVideoStatusSuperres : 0) |
-              (s.hwOpticalFlow ? kVideoStatusHwOpticalFlow : 0);
+    FfxVideoStatus f{};
+    f.state = static_cast<uint8_t>(s.state);
+    f.reason = static_cast<uint8_t>(s.reason);
+    f.upscaled = s.upscaled;
+    f.superres = s.superres;
+    f.hw_optical_flow = s.hwOpticalFlow;
+    f.source_width = s.sourceWidth;
+    f.source_height = s.sourceHeight;
+    f.width = s.width;
+    f.height = s.height;
+    f.fps = s.fps;
+    f.gpu_ns = s.gpuNs;
+    f.frames = s.frames;
+    f.dropped = s.dropped;
+    f.applied_revision = s.appliedRevision;
+    f.presented_fps = s.presentedFps;
+    f.generated = s.generated;
+    f.delay_us = s.delayUs;
+    ffx_encode_video_status(&f, out);
 }
 
 void StatusPage::attach(uint8_t* page) {
     std::lock_guard lock(lock_);
-    __atomic_store_n(sequenceWord(page), 1u, __ATOMIC_RELAXED);
-    std::atomic_thread_fence(std::memory_order_release);
-    memset(page + 12, 0, kStatusSize - 12);
-    putU32(page, kStatusMagic);
-    putU16(page + 4, kStatusVersion);
-    putU16(page + 6, kStatusSize);
-    __atomic_store_n(sequenceWord(page), 2u, __ATOMIC_RELEASE);
+    ffx_status_page_init(page);
     // Published last: presents count on a page whose header is already in place.
     __atomic_store_n(&page_, page, __ATOMIC_RELEASE);
 }
@@ -332,12 +253,7 @@ void StatusPage::writeVideo(const VideoStatus& status) {
 void StatusPage::write(size_t offset, const uint8_t* block, size_t size) {
     std::lock_guard lock(lock_);
     if (page_ == nullptr) return;
-    uint32_t* word = sequenceWord(page_);
-    const uint32_t sequence = __atomic_load_n(word, __ATOMIC_RELAXED);
-    __atomic_store_n(word, sequence + 1, __ATOMIC_RELAXED);
-    std::atomic_thread_fence(std::memory_order_release);
-    memcpy(page_ + offset, block, size);
-    __atomic_store_n(word, sequence + 2, __ATOMIC_RELEASE);
+    ffx_status_page_write_block(page_, offset, block, size);
 }
 
 }  // namespace framefx

@@ -9,6 +9,7 @@
 #include <ucontext.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include "core_ffi.h"
 #include "engine.h"
 
 #include <android-base/file.h>
@@ -44,16 +45,6 @@ const char* modeName(Mode mode) {
         case Mode::kExtrapolate: return "extrapolate";
     }
     return "extrapolate";
-}
-
-int videoStateRank(VideoState state) {
-    switch (state) {
-        case VideoState::kRunning: return 3;
-        case VideoState::kWaiting: return 2;
-        case VideoState::kDeclined: return 1;
-        case VideoState::kOff: return 0;
-    }
-    return 0;
 }
 
 // The editor's readouts of a plan: the swatch after the whole colour band and each colour node's
@@ -334,16 +325,21 @@ void Engine::publish(const uint8_t* snapshot) {
         if (config_.luwes != next.luwes) {
             if (next.luwes.on()) {
                 if (next.luwes.pacing == PacingMode::kTargetFps) {
-                    ALOGI("%s: luwes target %d fps%s %s, HUD protection %s, %s motion",
+                    ALOGI("%s: luwes target %d fps%s %s, %s motion%s, minFps=%d, q=%u, pm=%u, hz=%d",
                           package_.c_str(), next.luwes.targetFps,
                           next.luwes.capReal ? " (capped)" : "", modeName(next.luwes.mode),
-                          next.luwes.hudProtection ? "on" : "off",
-                          next.luwes.ownEngine ? "own" : "AFME");
+                          next.luwes.ownEngine ? "own" : "AFME",
+                          next.luwes.lowLatency ? ", low-latency" : "", next.luwes.minFps,
+                          static_cast<unsigned>(next.luwes.quality),
+                          static_cast<unsigned>(next.luwes.presentMode), next.luwes.surfaceHz);
                 } else {
-                    ALOGI("%s: luwes %dx %s, HUD protection %s, %s motion", package_.c_str(),
-                          next.luwes.multiplier, modeName(next.luwes.mode),
-                          next.luwes.hudProtection ? "on" : "off",
-                          next.luwes.ownEngine ? "own" : "AFME");
+                    ALOGI("%s: luwes %dx%s %s, %s motion%s, minFps=%d, q=%u, pm=%u, hz=%d",
+                          package_.c_str(), next.luwes.multiplier,
+                          next.luwes.capReal ? " (cadence)" : "", modeName(next.luwes.mode),
+                          next.luwes.ownEngine ? "own" : "AFME",
+                          next.luwes.lowLatency ? ", low-latency" : "", next.luwes.minFps,
+                          static_cast<unsigned>(next.luwes.quality),
+                          static_cast<unsigned>(next.luwes.presentMode), next.luwes.surfaceHz);
                 }
             } else {
                 ALOGI("%s: luwes off", package_.c_str());
@@ -422,36 +418,20 @@ void Engine::writeKelirLocked(const KelirTargetStatus& t) {
 
 void Engine::arbitrateVideoLocked() {
     const uint64_t prevWinner = activeVideoProxy_;
-    uint64_t bestId = 0;
-    const VideoSlot* best = nullptr;
+    std::vector<FfxVideoSlotCandidate> cands;
+    cands.reserve(videoSlots_.size());
     for (const auto& [id, slot] : videoSlots_) {
-        if (best == nullptr) {
-            bestId = id;
-            best = &slot;
-            continue;
-        }
-        const int rank = videoStateRank(slot.status.state);
-        const int bestRank = videoStateRank(best->status.state);
-        if (rank != bestRank) {
-            if (rank > bestRank) {
-                bestId = id;
-                best = &slot;
-            }
-        } else if (slot.status.frames != best->status.frames) {
-            if (slot.status.frames > best->status.frames) {
-                bestId = id;
-                best = &slot;
-            }
-        } else if (slot.status.fps != best->status.fps) {
-            if (slot.status.fps > best->status.fps) {
-                bestId = id;
-                best = &slot;
-            }
-        } else if (slot.seq > best->seq) {
-            bestId = id;
-            best = &slot;
-        }
+        FfxVideoSlotCandidate c = {};
+        c.id = id;
+        c.seq = slot.seq;
+        c.frames = slot.status.frames;
+        c.fps = slot.status.fps;
+        c.state = static_cast<uint8_t>(slot.status.state);
+        cands.push_back(c);
     }
+    const uint64_t bestId = ffx_arbitrate_video(cands.data(), cands.size());
+    auto it = bestId != 0 ? videoSlots_.find(bestId) : videoSlots_.end();
+    const VideoSlot* best = it != videoSlots_.end() ? &it->second : nullptr;
     activeVideoProxy_ = best != nullptr ? bestId : 0;
     const VideoStatus chosen = best != nullptr ? best->status : VideoStatus{};
     if (!hasVideoStatus_ || chosen != videoStatus_) {

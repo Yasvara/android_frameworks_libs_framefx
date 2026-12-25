@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "kelir/cache.h"
+#include "kelir/ffi.h"
 #include "kelir/shaders.h"
 #include "luwes/shaders.h"
 #include "src/engine.h"
@@ -891,49 +892,44 @@ bool prepare(Device& d, Swapchain& sc, uint32_t family) {
     return true;
 }
 
-bool retired(const Swapchain& sc, uint64_t lastUse) {
-    return lastUse <= sc.completed;
-}
-
 // A LUT slot for the plan: the one holding its band, else a retired one with the band staged. For
 // a plan without a band, any slot with defined texels; the first time, an identity. -1 when every
 // slot is still in flight.
 int selectLut(Swapchain& sc, const Plan& plan, int current) {
+    LutSlotQuery queries[kLuts] = {};
     for (int i = 0; i < kLuts; i++) {
         const LutSlot& l = sc.luts[i];
-        if (l.filled && l.luts == plan.luts && (plan.luts == nullptr || l.primaries == sc.primaries)) {
-            return i;
-        }
+        queries[i].filled = l.filled;
+        queries[i].matches_plan =
+                l.luts == plan.luts && (plan.luts == nullptr || l.primaries == sc.primaries);
+        queries[i].last_use = l.lastUse;
     }
-    if (plan.luts == nullptr && current >= 0) return current;
-    for (int i = 0; i < kLuts; i++) {
-        LutSlot& l = sc.luts[i];
-        if (i == current || !retired(sc, l.lastUse)) continue;
-        Lut identity;
-        const Lut* texels = &identity;
-        if (plan.luts != nullptr) {
-            texels = &plan.luts->get(sc.primaries);
-        } else {
-            BakeLut(nullptr, 0, sc.primaries, &identity);
-        }
-        memcpy(l.staging.map, texels->texels.data(), kLutBytes);
-        l.luts = plan.luts;
-        l.primaries = sc.primaries;
-        l.filled = true;
-        l.upload = true;
-        return i;
+    const LutSlotChoice choice =
+            framefx_kelir_select_lut_slot(queries, sc.completed, plan.luts != nullptr, current);
+    if (choice.slot < 0 || !choice.needs_upload) return choice.slot;
+    LutSlot& l = sc.luts[choice.slot];
+    Lut identity;
+    const Lut* texels = &identity;
+    if (plan.luts != nullptr) {
+        texels = &plan.luts->get(sc.primaries);
+    } else {
+        BakeLut(nullptr, 0, sc.primaries, &identity);
     }
-    return -1;
+    memcpy(l.staging.map, texels->texels.data(), kLutBytes);
+    l.luts = plan.luts;
+    l.primaries = sc.primaries;
+    l.filled = true;
+    l.upload = true;
+    return choice.slot;
 }
 
 // The UBO slot holding `plan`, with its LUT. When every slot is still in flight the frame keeps
 // the plan before, so a fast drag never waits on the GPU.
 int selectPlan(Device& d, Swapchain& sc, const std::shared_ptr<const Plan>& plan) {
     if (sc.ubo >= 0 && sc.ubos[sc.ubo].plan == plan) return sc.ubo;
-    int ubo = -1;
-    for (int i = 0; i < kUbos && ubo < 0; i++) {
-        if (i != sc.ubo && retired(sc, sc.ubos[i].lastUse)) ubo = i;
-    }
+    uint64_t lastUses[kUbos] = {};
+    for (int i = 0; i < kUbos; i++) lastUses[i] = sc.ubos[i].lastUse;
+    const int ubo = framefx_kelir_select_retired_ubo(lastUses, sc.completed, sc.ubo);
     if (ubo < 0) return sc.ubo;
     const int lut = selectLut(sc, *plan, sc.ubo >= 0 ? sc.ubos[sc.ubo].lut : -1);
     if (lut < 0) return sc.ubo;

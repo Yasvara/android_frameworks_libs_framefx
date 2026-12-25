@@ -70,6 +70,8 @@ VULKAN = [
     ("kDenseFrag", "dense.frag", "", "spirv1.0"),
     ("kSplatComp", "splat.comp", "", "spirv1.0"),
     ("kOfRefineComp", "of_refine.comp", "", "spirv1.0"),
+    ("kOfRefineQcomComp", "of_refine.comp", "#define QCOM_BLOCK_MATCH 1\n", "vulkan1.3"),
+    ("kPyramidQcomFrag", "pyramid.frag", "#define QCOM_BOX_FILTER 1\n", "vulkan1.3"),
 ]
 
 GLES = ["fullscreen.vert", "pyramid.frag", "motion.comp", "output.frag", "upscale.frag", "hud.frag", "of_refine.comp"]
@@ -160,6 +162,7 @@ def compile_module(tmp, text, stage, target, out):
         "spirv1.3": (["--target-env", "vulkan1.1"], "vulkan1.1"),
         "spirv1.4": (["--target-env", "vulkan1.1", "--target-env", "spirv1.4"], "vulkan1.1spv1.4"),
         "vulkan1.2": (["--target-env", "vulkan1.2"], "vulkan1.2"),
+        "vulkan1.3": (["--target-env", "vulkan1.3"], "vulkan1.3"),
     }[target]
     # Ray query needs GLSL 4.60.
     if target == "vulkan1.2":

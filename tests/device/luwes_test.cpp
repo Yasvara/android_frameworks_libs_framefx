@@ -13,8 +13,11 @@
 #include <gtest/gtest.h>
 #include <system/window.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -282,6 +285,85 @@ TEST(LuwesVulkanLifecycle, NoLeaksOverDeviceCycles) {
     }
     EXPECT_LE(OpenFds(), fds + 2);
     EXPECT_LT(RssKb() - rss, 16 * 1024) << "kB grown over 10 cycles";
+}
+
+// High-resolution (1920x1080) Vulkan benchmark exercising Adreno HW VK_NV_optical_flow +
+// edge-aware upsampling + bidirectional disocclusion on a moving textured foreground box over
+// a static textured background with a fixed HUD bar.
+TEST(LuwesVulkanBenchmark, FullHdOcclusionAndLatency) {
+    constexpr int kBenchW = 1920;
+    constexpr int kBenchH = 1080;
+    constexpr int kBenchHud = 48;
+    constexpr int kBoxW = 240;
+    constexpr int kBoxH = 240;
+    constexpr int kBoxStep = 12;
+
+    auto scene = [](int frame, int w, int h, std::vector<uint8_t>* pixels) {
+        const int boxX = 160 + (frame % 100) * kBoxStep;
+        const int boxY = (h - kBoxH) / 2;
+        uint8_t* dst = pixels->data();
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                uint8_t* p = dst + (y * w + x) * 4;
+                if (y < kBenchHud) {
+                    memcpy(p, kHudColor, 4);
+                    continue;
+                }
+                const bool inBox = x >= boxX && x < boxX + kBoxW && y >= boxY && y < boxY + kBoxH;
+                const uint32_t hx = inBox ? static_cast<uint32_t>((x - boxX) >> 3)
+                                          : static_cast<uint32_t>(x >> 4);
+                const uint32_t hy = inBox ? static_cast<uint32_t>((y - boxY) >> 3)
+                                          : static_cast<uint32_t>(y >> 4);
+                const uint32_t hv = Hash(static_cast<int>(hx), static_cast<int>(hy));
+                p[0] = static_cast<uint8_t>(inBox ? ((hv & 0x7fu) | 0x80u) : (hv & 0x7fu));
+                p[1] = static_cast<uint8_t>(inBox ? (((hv >> 8) & 0x7fu) | 0x60u)
+                                                  : ((hv >> 8) & 0x60u));
+                p[2] = static_cast<uint8_t>((hv >> 16) & 0xffu);
+                p[3] = 255;
+            }
+        }
+    };
+
+    Apply(Luwes(2, Mode::kInterpolate));
+    VkGame game(scene, VkOptions{.width = kBenchW, .height = kBenchH});
+    game.periodNs = VkGame::kRefreshNs * Presents(2, VkGame::kRefreshNs);
+    for (int i = 0; i < 30; i++) game.present();
+
+    std::vector<double> ms;
+    ms.reserve(30);
+    double hudErrSum = 0.0;
+    int genCount = 0;
+    for (int i = 0; i < 30; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::vector<Frame> frames = game.present();
+        const auto t1 = std::chrono::steady_clock::now();
+        ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        if (frames.size() >= 2) {
+            const Frame& gen = frames[0];
+            double sum = 0.0;
+            int n = 0;
+            for (int y = 4; y < kBenchHud - 4; y += 2) {
+                for (int x = 0; x < kBenchW; x += 4) {
+                    for (int c = 0; c < 3; c++) {
+                        sum += std::abs(gen.rgba[(y * kBenchW + x) * 4 + c] - kHudColor[c]);
+                        n++;
+                    }
+                }
+            }
+            hudErrSum += sum / n;
+            genCount++;
+        }
+    }
+    std::sort(ms.begin(), ms.end());
+    const double p50 = ms[ms.size() / 2];
+    const double p95 = ms[(ms.size() * 95) / 100];
+    const double avgHud = genCount > 0 ? hudErrSum / genCount : 0.0;
+    const LuwesStatus status = ReadStatus();
+    std::printf("[BENCH 1080p 2x Interp] p50=%.2fms p95=%.2fms hudErr=%.2f gen=%d source=%d\n",
+                p50, p95, avgHud, genCount, static_cast<int>(status.source));
+    EXPECT_EQ(Api::kVulkan, status.api);
+    EXPECT_GT(genCount, 0);
+    EXPECT_LT(avgHud, 4.0);
 }
 
 }  // namespace

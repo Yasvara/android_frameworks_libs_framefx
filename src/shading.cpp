@@ -10,7 +10,6 @@
 #include <GLES2/gl2.h>
 #include <log/log.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -18,8 +17,9 @@
 #include <vector>
 
 #include "lapis/recorder.h"
-#include "src/pipeline_set.h"
+#include "src/core_ffi.h"
 #include "src/engine.h"
+#include "src/pipeline_set.h"
 
 extern "C" {
 uint8_t framefx_lapis_shading_frame(void* governor, int64_t now_ns, int64_t refresh_ns,
@@ -27,18 +27,14 @@ uint8_t framefx_lapis_shading_frame(void* governor, int64_t now_ns, int64_t refr
 size_t framefx_lapis_shading_governor_size();
 }
 
-#ifndef GL_SHADING_RATE_1X1_PIXELS_QCOM
-#define GL_SHADING_RATE_1X1_PIXELS_QCOM 0x96A6
-#define GL_SHADING_RATE_2X1_PIXELS_QCOM 0x96A8
-#define GL_SHADING_RATE_2X2_PIXELS_QCOM 0x96A9
-#define GL_SHADING_RATE_4X4_PIXELS_QCOM 0x96AE
-#endif
-
 namespace framefx::shading {
 namespace {
 
 // The rate code of the frame being drawn, written once per present, read at every bind.
 std::atomic<int> gRate{0};
+// Hardware maxFragmentSize reported by the active Vulkan device (0 = unknown/unclamped).
+std::atomic<uint32_t> gMaxFragW{0};
+std::atomic<uint32_t> gMaxFragH{0};
 
 const VkBaseInStructure* find(const void* chain, VkStructureType type) {
     for (auto* p = static_cast<const VkBaseInStructure*>(chain); p != nullptr; p = p->pNext) {
@@ -47,15 +43,10 @@ const VkBaseInStructure* find(const void* chain, VkStructureType type) {
     return nullptr;
 }
 
-// --- Pipelines that carry the rate as dynamic state -------------------------------------------
-
-// Depth-tested pipelines with the rate as dynamic state, ours or the game's: they shade at the
-// frame's rate, or the game's own when that is coarser.
 PipelineSet& scenePipelines() {
     static PipelineSet* set = new PipelineSet();
     return *set;
 }
-// The game's own dynamic-rate pipelines that test no depth: they get the game's rate back.
 PipelineSet& flatPipelines() {
     static PipelineSet* set = new PipelineSet();
     return *set;
@@ -65,10 +56,9 @@ uint64_t bits(VkPipeline p) {
     return reinterpret_cast<uint64_t>(p);
 }
 
-// Render passes by subpass: bit i set where subpass i has a depth attachment.
 std::mutex gPassLock;
 std::unordered_map<uint64_t, uint64_t> gPassDepth;
-std::unordered_map<VkDevice, bool> gDevices;  // granted devices
+std::unordered_map<VkDevice, bool> gDevices;
 std::atomic<PFN_vkCmdSetFragmentShadingRateKHR> gSetRate{nullptr};
 std::atomic<uint32_t> gSeen{0};
 
@@ -103,7 +93,8 @@ std::atomic<PFN_vkCmdBindPipeline> gBindPipeline{nullptr};
 VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* info,
                                                 const VkAllocationCallbacks* allocator,
                                                 VkRenderPass* pass) {
-    const VkResult r = gCreateRenderPass.load(std::memory_order_relaxed)(device, info, allocator, pass);
+    const VkResult r =
+            gCreateRenderPass.load(std::memory_order_relaxed)(device, info, allocator, pass);
     if (r == VK_SUCCESS) rememberPass(*pass, depthMask(info->pSubpasses, info->subpassCount));
     return r;
 }
@@ -112,7 +103,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2(VkDevice device,
                                                  const VkRenderPassCreateInfo2* info,
                                                  const VkAllocationCallbacks* allocator,
                                                  VkRenderPass* pass) {
-    const VkResult r = gCreateRenderPass2.load(std::memory_order_relaxed)(device, info, allocator, pass);
+    const VkResult r =
+            gCreateRenderPass2.load(std::memory_order_relaxed)(device, info, allocator, pass);
     if (r == VK_SUCCESS) rememberPass(*pass, depthMask(info->pSubpasses, info->subpassCount));
     return r;
 }
@@ -134,64 +126,60 @@ bool hasDynamic(const VkPipelineDynamicStateCreateInfo* d, VkDynamicState state)
     return false;
 }
 
-// What a pipeline is to shading, counted for the log.
-enum Verdict {
-    kShades,      // depth-tested; we add the dynamic rate
-    kGameScene,   // depth-tested with the game's own dynamic rate
-    kGameFlat,    // the game's own dynamic rate, no depth test
-    kOwnRate,     // a fixed rate of the game's, or a library
-    kNoDepthTest,
-    kUnknownPass,
-    kNoDepthAttachment,
-    kVerdicts
+enum Verdict : uint8_t {
+    kShades = 0,
+    kGameScene = 1,
+    kGameFlat = 2,
+    kOwnRate = 3,
+    kNoDepthTest = 4,
+    kUnknownPass = 5,
+    kNoDepthAttachment = 6,
+    kVerdicts = 7
 };
 std::atomic<uint32_t> gVerdicts[kVerdicts] = {};
 
-// A depth test that passes everything (UI drawn over the scene in its pass) is none.
-bool testsDepth(const VkGraphicsPipelineCreateInfo& info) {
-    const VkPipelineDepthStencilStateCreateInfo* ds = info.pDepthStencilState;
-    if (ds == nullptr ||
-        (info.pRasterizationState != nullptr && info.pRasterizationState->rasterizerDiscardEnable)) {
-        return false;
+Verdict verdictOf(const VkGraphicsPipelineCreateInfo& info) {
+    FfxShadingPipelineInput in = {};
+    in.is_pipeline_library = (info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+    in.has_dynamic_fsr =
+            hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+    if (!in.has_dynamic_fsr) {
+        const auto* own = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(
+                find(info.pNext,
+                     VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR));
+        in.has_fixed_non_unit_rate =
+                own != nullptr && (own->fragmentSize.width != 1 || own->fragmentSize.height != 1);
     }
-    const bool on =
-            ds->depthTestEnable || hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE);
-    const bool always = ds->depthCompareOp == VK_COMPARE_OP_ALWAYS &&
-            !hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP);
-    return on && !always;
-}
-
-// 3D work: it tests depth into a depth attachment.
-Verdict depthVerdict(const VkGraphicsPipelineCreateInfo& info) {
-    if (!testsDepth(info)) return kNoDepthTest;
+    const VkPipelineDepthStencilStateCreateInfo* ds = info.pDepthStencilState;
+    in.has_depth_stencil_state = ds != nullptr;
+    in.rasterizer_discard_enable =
+            info.pRasterizationState != nullptr && info.pRasterizationState->rasterizerDiscardEnable;
+    in.has_dynamic_rasterizer_discard =
+            hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE);
+    if (ds != nullptr) {
+        in.depth_test_enable = ds->depthTestEnable != VK_FALSE;
+        in.has_dynamic_depth_test_enable =
+                hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE);
+        in.depth_compare_always = ds->depthCompareOp == VK_COMPARE_OP_ALWAYS;
+        in.has_dynamic_depth_compare_op =
+                hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP);
+    }
     if (info.renderPass == VK_NULL_HANDLE) {
+        in.uses_dynamic_rendering = true;
         const auto* rendering = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(
                 find(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO));
-        return rendering != nullptr && rendering->depthAttachmentFormat != VK_FORMAT_UNDEFINED
-                ? kShades
-                : kNoDepthAttachment;
-    }
-    std::lock_guard lock(gPassLock);
-    const auto it = gPassDepth.find(reinterpret_cast<uint64_t>(info.renderPass));
-    if (it == gPassDepth.end()) return kUnknownPass;
-    return info.subpass < 64 && (it->second >> info.subpass & 1) != 0 ? kShades
-                                                                        : kNoDepthAttachment;
-}
-
-Verdict verdictOf(const VkGraphicsPipelineCreateInfo& info) {
-    if ((info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0) return kOwnRate;
-    const bool gameDynamic = hasDynamic(info.pDynamicState, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
-    if (!gameDynamic) {
-        // A fixed rate other than full is the game's choice; a full one we override dynamically.
-        const auto* own = reinterpret_cast<const VkPipelineFragmentShadingRateStateCreateInfoKHR*>(
-                find(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR));
-        if (own != nullptr && (own->fragmentSize.width != 1 || own->fragmentSize.height != 1)) {
-            return kOwnRate;
+        in.dynamic_has_depth_attachment =
+                rendering != nullptr && rendering->depthAttachmentFormat != VK_FORMAT_UNDEFINED;
+    } else {
+        std::lock_guard lock(gPassLock);
+        const auto it = gPassDepth.find(reinterpret_cast<uint64_t>(info.renderPass));
+        if (it != gPassDepth.end()) {
+            in.pass_known = true;
+            in.subpass_has_depth_attachment =
+                    info.subpass < 64 && ((it->second >> info.subpass) & 1) != 0;
         }
     }
-    const Verdict depth = depthVerdict(info);
-    if (gameDynamic) return depth == kShades ? kGameScene : kGameFlat;
-    return depth;
+    return static_cast<Verdict>(ffx_shading_classify_pipeline(&in));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache,
@@ -222,7 +210,6 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipeli
               gVerdicts[kNoDepthTest].load(), gVerdicts[kUnknownPass].load(),
               gVerdicts[kNoDepthAttachment].load());
     }
-    // The game's own dynamic-rate pipelines need nothing changed, only remembering.
     if (count + tracked == 0 || !scenePipelines().reserve(count + tracked)) {
         return next(device, cache, n, infos, allocator, out);
     }
@@ -263,76 +250,67 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
     gDestroyPipeline.load(std::memory_order_relaxed)(device, pipeline, allocator);
 }
 
-// The rate state of the command buffer this thread records: the game's own last rate, and whether
-// what is bound now shades at ours. A thread that switches buffers starts over from full rate.
-struct Recording {
+struct RecordingSlot {
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkExtent2D game = {1, 1};
-    VkFragmentShadingRateCombinerOpKHR ops[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-                                                 VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
-    bool scene = false;      // a depth-tested dynamic-rate pipeline is bound
-    bool overridden = false;  // the buffer holds our rate, not the game's
+    FfxShadingRecording state = {1, 1, 0, 0, false, false};
 };
-thread_local Recording tRecording;
+thread_local RecordingSlot tRecording;
 
-Recording& recordingOf(VkCommandBuffer cb) {
-    if (tRecording.cb != cb) tRecording = Recording{cb};
-    return tRecording;
+FfxShadingRecording& recordingOf(VkCommandBuffer cb) {
+    if (tRecording.cb != cb) {
+        tRecording.cb = cb;
+        ffx_shading_recording_reset(&tRecording.state);
+    }
+    return tRecording.state;
 }
 
 std::atomic<PFN_vkCmdSetFragmentShadingRateKHR> gGameSetRate{nullptr};
 
-// The coarser of the game's rate and the frame's.
-VkExtent2D sceneSize(const Recording& r) {
-    const VkExtent2D ours = sizeOf(gRate.load(std::memory_order_relaxed));
-    return {std::max(r.game.width, ours.width), std::max(r.game.height, ours.height)};
-}
-
-void emit(VkCommandBuffer cb, Recording& r, bool scene) {
+void dispatchEmit(VkCommandBuffer cb, const FfxShadingEmit& e) {
+    if (!e.should_emit) return;
     const PFN_vkCmdSetFragmentShadingRateKHR set = gSetRate.load(std::memory_order_relaxed);
     if (set == nullptr) return;
-    const VkExtent2D size = scene ? sceneSize(r) : r.game;
-    set(cb, &size, r.ops);
-    r.overridden = scene && (size.width != r.game.width || size.height != r.game.height);
+    const VkExtent2D size = {e.width, e.height};
+    const VkFragmentShadingRateCombinerOpKHR ops[2] = {
+            static_cast<VkFragmentShadingRateCombinerOpKHR>(e.op0),
+            static_cast<VkFragmentShadingRateCombinerOpKHR>(e.op1),
+    };
+    set(cb, &size, ops);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint point,
                                            VkPipeline pipeline) {
     gBindPipeline.load(std::memory_order_relaxed)(cb, point, pipeline);
     if (point != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+    const int rate = gRate.load(std::memory_order_relaxed);
     if (scenePipelines().contains(bits(pipeline))) {
-        // Where Lapis has found the scene, only its pass before the tonemap and HUD shades
-        // coarse: a HUD drawn with depth (Genshin's) keeps the game's rate. Every bind sets the
-        // rate, as the pipelines we made dynamic have no other.
-        Recording& r = recordingOf(cb);
-        r.scene = lapis::sceneState(cb) != 0;
-        emit(cb, r, r.scene);
+        FfxShadingRecording& r = recordingOf(cb);
+        dispatchEmit(cb, ffx_shading_on_bind_pipeline(&r, 1, lapis::sceneState(cb) != 0, rate));
     } else if (flatPipelines().contains(bits(pipeline))) {
-        Recording& r = recordingOf(cb);
-        r.scene = false;
-        if (r.overridden) emit(cb, r, false);
+        FfxShadingRecording& r = recordingOf(cb);
+        dispatchEmit(cb, ffx_shading_on_bind_pipeline(&r, 2, false, rate));
     } else if (tRecording.cb == cb) {
-        tRecording.scene = false;
+        ffx_shading_on_bind_pipeline(&tRecording.state, 0, false, rate);
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdSetFragmentShadingRate(
         VkCommandBuffer cb, const VkExtent2D* size,
         const VkFragmentShadingRateCombinerOpKHR ops[2]) {
-    Recording& r = recordingOf(cb);
-    r.game = *size;
-    r.ops[0] = ops[0];
-    r.ops[1] = ops[1];
+    if (size == nullptr || ops == nullptr) return;
+    FfxShadingRecording& r = recordingOf(cb);
     static std::atomic<uint32_t> logged{0};
     if ((size->width != 1 || size->height != 1) && logged.fetch_add(1) < 4) {
         ALOGI("shading: the game sets %ux%u itself", size->width, size->height);
     }
-    if (!r.scene) {
+    const FfxShadingEmit e = ffx_shading_on_set_rate(
+            &r, size->width, size->height, static_cast<uint32_t>(ops[0]),
+            static_cast<uint32_t>(ops[1]), gRate.load(std::memory_order_relaxed));
+    if (!e.should_emit) {
         gGameSetRate.load(std::memory_order_relaxed)(cb, size, ops);
-        r.overridden = false;
         return;
     }
-    emit(cb, r, true);
+    dispatchEmit(cb, e);
 }
 
 template <typename Fn>
@@ -359,21 +337,9 @@ using ShadingRateFn = void (*)(GLenum);
 std::atomic<EnableFn> gEnable{nullptr};
 std::atomic<EnableFn> gDisable{nullptr};
 std::atomic<ShadingRateFn> gGlRate{nullptr};
-// A copy: libEGL hands the host struct over from its stack.
 framefx_gl_host gGlHost = {};
 std::once_flag gGlOnce;
 
-GLenum glRateOf(int rate) {
-    switch (rate) {
-        case 1: return GL_SHADING_RATE_2X1_PIXELS_QCOM;
-        case 2: return GL_SHADING_RATE_2X2_PIXELS_QCOM;
-        case 3: return GL_SHADING_RATE_4X4_PIXELS_QCOM;
-        default: return GL_SHADING_RATE_1X1_PIXELS_QCOM;
-    }
-}
-
-// The driver's rate entry point, looked up from inside the game's GL call so its context is
-// current: GL_QCOM_shading_rate, else the EXT one whose rate values match.
 ShadingRateFn glShadingRate() {
     std::call_once(gGlOnce, [] {
         if (gGlHost.proc == nullptr) return;
@@ -383,19 +349,26 @@ ShadingRateFn glShadingRate() {
                 ? reinterpret_cast<const char*>(getString(GL_EXTENSIONS))
                 : nullptr;
         if (all == nullptr) return;
+        const size_t len = strlen(all);
         void* fn = nullptr;
-        if (strstr(all, "GL_QCOM_shading_rate") != nullptr) fn = gGlHost.proc("glShadingRateQCOM");
-        if (fn == nullptr && strstr(all, "GL_EXT_fragment_shading_rate") != nullptr) {
+        constexpr char kQcom[] = "GL_QCOM_shading_rate";
+        constexpr char kExt[] = "GL_EXT_fragment_shading_rate";
+        if (ffx_gl_has_extension(reinterpret_cast<const uint8_t*>(all), len,
+                                 reinterpret_cast<const uint8_t*>(kQcom), sizeof(kQcom) - 1)) {
+            fn = gGlHost.proc("glShadingRateQCOM");
+        }
+        if (fn == nullptr &&
+            ffx_gl_has_extension(reinterpret_cast<const uint8_t*>(all), len,
+                                 reinterpret_cast<const uint8_t*>(kExt), sizeof(kExt) - 1)) {
             fn = gGlHost.proc("glShadingRateEXT");
         }
         gGlRate.store(reinterpret_cast<ShadingRateFn>(fn), std::memory_order_relaxed);
-        ALOGI("shading: GLES %s", fn != nullptr ? "rate while depth test is on" : "has no shading rate");
+        ALOGI("shading: GLES %s",
+              fn != nullptr ? "rate while depth test is on" : "has no shading rate");
     });
     return gGlRate.load(std::memory_order_relaxed);
 }
 
-// GLES shading only in a game that draws with GLES, on the thread that presents its frames: a
-// Vulkan game's WebView or a helper context keeps full rate.
 std::atomic<bool> gVulkanGame{false};
 thread_local bool tGamePresents = false;
 
@@ -406,28 +379,27 @@ bool glShades() {
 void Enable(GLenum cap) {
     gEnable.load(std::memory_order_relaxed)(cap);
     if (cap != GL_DEPTH_TEST || !glShades()) return;
-    if (const ShadingRateFn set = glShadingRate()) set(glRateOf(gRate.load(std::memory_order_relaxed)));
+    if (const ShadingRateFn set = glShadingRate()) {
+        set(static_cast<GLenum>(ffx_shading_gl_rate_of(gRate.load(std::memory_order_relaxed))));
+    }
 }
 
 void Disable(GLenum cap) {
     gDisable.load(std::memory_order_relaxed)(cap);
     if (cap != GL_DEPTH_TEST || !glShades()) return;
-    if (const ShadingRateFn set = glShadingRate()) set(GL_SHADING_RATE_1X1_PIXELS_QCOM);
+    if (const ShadingRateFn set = glShadingRate()) {
+        set(static_cast<GLenum>(ffx_shading_gl_rate_of(0)));
+    }
 }
 
 }  // namespace
 
 VkExtent2D sizeOf(int rate) {
-    switch (rate) {
-        case 1: return {2, 1};
-        case 2: return {2, 2};
-        case 3: return {4, 4};
-        default: return {1, 1};
-    }
+    const FfxExtent2D e = ffx_shading_size_of(rate);
+    return {e.width, e.height};
 }
 
-void onDevice(const framefx_vk_instance& in, VkPhysicalDevice physical, VkDevice device,
-              bool on) {
+void onDevice(const framefx_vk_instance& in, VkPhysicalDevice physical, VkDevice device, bool on) {
     gVulkanGame.store(true, std::memory_order_relaxed);
     if (on && in.get_device_proc_addr != nullptr) {
         gSetRate.store(reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(
@@ -441,6 +413,8 @@ void onDevice(const framefx_vk_instance& in, VkPhysicalDevice physical, VkDevice
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props.pNext = &fsr;
         in.get_properties2(physical, &props);
+        gMaxFragW.store(fsr.maxFragmentSize.width, std::memory_order_relaxed);
+        gMaxFragH.store(fsr.maxFragmentSize.height, std::memory_order_relaxed);
         ALOGI("shading: device %p, fragments up to %ux%u", device, fsr.maxFragmentSize.width,
               fsr.maxFragmentSize.height);
     }
@@ -480,13 +454,15 @@ PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool sha
 }
 
 void onPresent(const TextureSettings& s, int64_t nowNs, int64_t refreshNs) {
-    int next = s.shadingRate;
+    const uint8_t cappedMax = ffx_shading_clamp_rate(
+            static_cast<uint8_t>(s.shadingRate < 0 ? 0 : s.shadingRate),
+            gMaxFragW.load(std::memory_order_relaxed), gMaxFragH.load(std::memory_order_relaxed));
+    int next = cappedMax;
     std::lock_guard lock(gGovernorLock);
-    if (s.shadingRate != 0 && s.shadingAdaptive) {
+    if (cappedMax != 0 && s.shadingAdaptive) {
         static const bool fits = framefx_lapis_shading_governor_size() <= sizeof(gGovernor.state);
-        next = fits ? framefx_lapis_shading_frame(gGovernor.state, nowNs, refreshNs,
-                                                  static_cast<uint8_t>(s.shadingRate))
-                    : s.shadingRate;
+        next = fits ? framefx_lapis_shading_frame(gGovernor.state, nowNs, refreshNs, cappedMax)
+                    : cappedMax;
     }
     gRate.store(next, std::memory_order_relaxed);
     if (next != gLogged) {

@@ -571,6 +571,233 @@ DeviceRequest::DeviceRequest(const framefx_vk_instance& in, VkPhysicalDevice phy
         }
     }
 
+    // Adreno hardware image processing (TP box filter, weighted sample, block match).
+    const auto* ownIp1 = reinterpret_cast<const VkPhysicalDeviceImageProcessingFeaturesQCOM*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM));
+    if (ownIp1 != nullptr) {
+        granted_.imageProcessing =
+                ownIp1->textureBoxFilter == VK_TRUE || ownIp1->textureSampleWeighted == VK_TRUE;
+    } else if (supports(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME) && in.get_features2 != nullptr) {
+        VkPhysicalDeviceImageProcessingFeaturesQCOM has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.textureBoxFilter == VK_TRUE || has.textureSampleWeighted == VK_TRUE ||
+            has.textureBlockMatch == VK_TRUE) {
+            imageProcessing_ = {};
+            imageProcessing_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_FEATURES_QCOM;
+            imageProcessing_.textureSampleWeighted = has.textureSampleWeighted;
+            imageProcessing_.textureBoxFilter = has.textureBoxFilter;
+            imageProcessing_.textureBlockMatch = has.textureBlockMatch;
+            imageProcessing_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &imageProcessing_;
+            enable(VK_QCOM_IMAGE_PROCESSING_EXTENSION_NAME);
+            granted_.imageProcessing = true;
+        }
+    }
+
+    // Adreno hardware window block matching (32x32 TP SAD/SSD motion refinement & cost).
+    const auto* ownIp2 = reinterpret_cast<const VkPhysicalDeviceImageProcessing2FeaturesQCOM*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM));
+    if (ownIp2 != nullptr) {
+        granted_.imageProcessing2 = ownIp2->textureBlockMatch2 == VK_TRUE;
+    } else if (granted_.imageProcessing && supports(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME) &&
+               in.get_features2 != nullptr) {
+        VkPhysicalDeviceImageProcessing2FeaturesQCOM has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.textureBlockMatch2 == VK_TRUE) {
+            imageProcessing2_ = {};
+            imageProcessing2_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_PROCESSING_2_FEATURES_QCOM;
+            imageProcessing2_.textureBlockMatch2 = VK_TRUE;
+            imageProcessing2_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &imageProcessing2_;
+            enable(VK_QCOM_IMAGE_PROCESSING_2_EXTENSION_NAME);
+            granted_.imageProcessing2 = true;
+        }
+    }
+
+    // Wave-64 subgroup rotation for register-only neighbor exchanges.
+    const auto* ownRot = reinterpret_cast<const VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR*>(
+            find(asked.pNext,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR));
+    if (ownRot != nullptr) {
+        granted_.subgroupRotate = ownRot->shaderSubgroupRotate == VK_TRUE;
+    } else if (supports(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME) &&
+               in.get_features2 != nullptr) {
+        VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.shaderSubgroupRotate == VK_TRUE) {
+            subgroupRotate_ = {};
+            subgroupRotate_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR;
+            subgroupRotate_.shaderSubgroupRotate = VK_TRUE;
+            subgroupRotate_.shaderSubgroupRotateClustered = has.shaderSubgroupRotateClustered;
+            subgroupRotate_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &subgroupRotate_;
+            enable(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME);
+            granted_.subgroupRotate = true;
+        }
+    }
+
+    // Low-latency VSync present mode (FIFO_LATEST_READY).
+    const auto* ownFifoLr =
+            reinterpret_cast<const VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT*>(find(
+                    asked.pNext,
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT));
+    if (ownFifoLr != nullptr) {
+        granted_.fifoLatestReady = ownFifoLr->presentModeFifoLatestReady == VK_TRUE;
+    } else if (supports(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) &&
+               in.get_features2 != nullptr) {
+        VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.presentModeFifoLatestReady == VK_TRUE) {
+            fifoLatestReady_ = {};
+            fifoLatestReady_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT;
+            fifoLatestReady_.presentModeFifoLatestReady = VK_TRUE;
+            fifoLatestReady_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &fifoLatestReady_;
+            enable(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+            granted_.fifoLatestReady = true;
+        }
+    }
+
+    // Dynamic present-mode switching without swapchain recreation (swapchain_maintenance1).
+    const auto* ownScm =
+            reinterpret_cast<const VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT*>(find(
+                    asked.pNext,
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT));
+    const char* scmExt = supports(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+            ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
+            : (supports(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+                       ? VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
+                       : nullptr);
+    if (ownScm != nullptr) {
+        granted_.swapchainMaintenance1 = ownScm->swapchainMaintenance1 == VK_TRUE;
+    } else if (scmExt != nullptr && in.get_features2 != nullptr) {
+        VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.swapchainMaintenance1 == VK_TRUE) {
+            swapchainMaintenance1_ = {};
+            swapchainMaintenance1_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+            swapchainMaintenance1_.swapchainMaintenance1 = VK_TRUE;
+            swapchainMaintenance1_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &swapchainMaintenance1_;
+            enable(scmExt);
+            granted_.swapchainMaintenance1 = true;
+        }
+    }
+
+    // Precision display-present tracking (present_id2 + present_wait2).
+    const auto* ownPid2 = reinterpret_cast<const VkPhysicalDevicePresentId2FeaturesKHR*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR));
+    const auto* ownPw2 = reinterpret_cast<const VkPhysicalDevicePresentWait2FeaturesKHR*>(
+            find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR));
+    if (ownPid2 != nullptr && ownPw2 != nullptr) {
+        granted_.presentWait2 =
+                ownPid2->presentId2 == VK_TRUE && ownPw2->presentWait2 == VK_TRUE;
+    } else if (ownPid2 == nullptr && ownPw2 == nullptr &&
+               supports(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+               supports(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME) && in.get_features2 != nullptr) {
+        VkPhysicalDevicePresentId2FeaturesKHR hasId = {};
+        hasId.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+        VkPhysicalDevicePresentWait2FeaturesKHR hasWait = {};
+        hasWait.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+        hasId.pNext = &hasWait;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &hasId;
+        in.get_features2(physical, &features);
+        if (hasId.presentId2 == VK_TRUE && hasWait.presentWait2 == VK_TRUE) {
+            presentId2_ = {};
+            presentId2_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+            presentId2_.presentId2 = VK_TRUE;
+            presentId2_.pNext = const_cast<void*>(info_.pNext);
+            presentWait2_ = {};
+            presentWait2_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+            presentWait2_.presentWait2 = VK_TRUE;
+            presentWait2_.pNext = &presentId2_;
+            info_.pNext = &presentWait2_;
+            enable(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+            enable(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+            granted_.presentWait2 = true;
+        }
+    }
+
+    // UBWC / image compression control for internal FrameFX buffers.
+    const auto* ownComp = reinterpret_cast<const VkPhysicalDeviceImageCompressionControlFeaturesEXT*>(
+            find(asked.pNext,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT));
+    if (ownComp != nullptr) {
+        granted_.imageCompression = ownComp->imageCompressionControl == VK_TRUE;
+    } else if (supports(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) &&
+               in.get_features2 != nullptr) {
+        VkPhysicalDeviceImageCompressionControlFeaturesEXT has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.imageCompressionControl == VK_TRUE) {
+            imageCompression_ = {};
+            imageCompression_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+            imageCompression_.imageCompressionControl = VK_TRUE;
+            imageCompression_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &imageCompression_;
+            enable(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+            granted_.imageCompression = true;
+        }
+    }
+
+    // Dynamic rendering local read (keep multi-pass intermediates in Adreno GMEM).
+    const auto* ownDrlr =
+            reinterpret_cast<const VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR*>(find(
+                    asked.pNext,
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR));
+    if (ownDrlr != nullptr) {
+        granted_.dynamicRenderingLocalRead = ownDrlr->dynamicRenderingLocalRead == VK_TRUE;
+    } else if (supports(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) &&
+               in.get_features2 != nullptr) {
+        VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR has = {};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &has;
+        in.get_features2(physical, &features);
+        if (has.dynamicRenderingLocalRead == VK_TRUE) {
+            dynamicRenderingLocalRead_ = {};
+            dynamicRenderingLocalRead_.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR;
+            dynamicRenderingLocalRead_.dynamicRenderingLocalRead = VK_TRUE;
+            dynamicRenderingLocalRead_.pNext = const_cast<void*>(info_.pNext);
+            info_.pNext = &dynamicRenderingLocalRead_;
+            enable(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+            granted_.dynamicRenderingLocalRead = true;
+        }
+    }
+
     // Adreno GMEM tile properties & store-op none (skip redundant GMEM->DDR writeback).
     const auto* ownTile = reinterpret_cast<const VkPhysicalDeviceTilePropertiesFeaturesQCOM*>(
             find(asked.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM));
@@ -594,6 +821,63 @@ DeviceRequest::DeviceRequest(const framefx_vk_instance& in, VkPhysicalDevice phy
         }
     }
     granted_.storeOpNone = offer(VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+    granted_.rotatedCopy = offer(VK_QCOM_ROTATED_COPY_COMMANDS_EXTENSION_NAME);
+    granted_.renderPassTransform = offer(VK_QCOM_RENDER_PASS_TRANSFORM_EXTENSION_NAME);
+    granted_.pushDescriptor = offer(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    granted_.presentTiming = offer(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+
+    // Append dedicated async compute queue family when the physical device exposes one and the
+    // game did not already request it.
+    if (in.instance != VK_NULL_HANDLE) {
+        using GetInstProcFn = PFN_vkGetInstanceProcAddr;
+        static const auto getInstProc = reinterpret_cast<GetInstProcFn>(
+                dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr"));
+        auto getQProps = getInstProc != nullptr
+                ? reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+                          getInstProc(in.instance, "vkGetPhysicalDeviceQueueFamilyProperties"))
+                : nullptr;
+        if (getQProps != nullptr) {
+            uint32_t qCount = 0;
+            getQProps(physical, &qCount, nullptr);
+            if (qCount > 0 && qCount <= 16) {
+                std::vector<VkQueueFamilyProperties> qProps(qCount);
+                getQProps(physical, &qCount, qProps.data());
+                uint32_t asyncFamily = UINT32_MAX;
+                for (uint32_t q = 0; q < qCount; q++) {
+                    const VkQueueFlags fl = qProps[q].queueFlags;
+                    if ((fl & VK_QUEUE_COMPUTE_BIT) != 0 && (fl & VK_QUEUE_GRAPHICS_BIT) == 0 &&
+                        qProps[q].queueCount > 0) {
+                        asyncFamily = q;
+                        break;
+                    }
+                }
+                if (asyncFamily != UINT32_MAX) {
+                    bool alreadyRequested = false;
+                    for (uint32_t i = 0; i < info_.queueCreateInfoCount; i++) {
+                        if (info_.pQueueCreateInfos[i].queueFamilyIndex == asyncFamily) {
+                            alreadyRequested = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyRequested) {
+                        if (queues_.empty()) {
+                            queues_.assign(info_.pQueueCreateInfos,
+                                           info_.pQueueCreateInfos + info_.queueCreateInfoCount);
+                        }
+                        VkDeviceQueueCreateInfo asyncCi = {};
+                        asyncCi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                        asyncCi.queueFamilyIndex = asyncFamily;
+                        asyncCi.queueCount = 1;
+                        asyncCi.pQueuePriorities = &asyncComputePriority_;
+                        queues_.push_back(asyncCi);
+                        info_.queueCreateInfoCount = static_cast<uint32_t>(queues_.size());
+                        info_.pQueueCreateInfos = queues_.data();
+                        granted_.asyncCompute = true;
+                    }
+                }
+            }
+        }
+    }
 
     info_.enabledExtensionCount = static_cast<uint32_t>(extensions_.size());
     info_.ppEnabledExtensionNames = extensions_.data();
@@ -626,11 +910,17 @@ void onDevice(const framefx_vk_instance& in, VkDevice device, const Granted& g) 
                 in.get_device_proc_addr(device, "vkGetDeviceFaultInfoEXT"));
     }
     if (g.any()) {
-        ALOGI("extensions: device %p with queue priority %s, fault report %s, ASTC RGBA8 %s, "
-              "pipeline log %s, shading rate %s, ray query %s, geometry capture %s",
-              device, priorityName(g.queuePriority), state.getFaultInfo ? "on" : "off",
-              g.astcDecode ? "on" : "off", g.pipelineFeedback ? "on" : "off",
-              g.shading ? "on" : "off", g.rays ? "on" : "off", g.capture ? "on" : "off");
+        ALOGI("extensions: device %p prio=%s fault=%d astc=%d pipeLog=%d vrs=%d rays=%d cap=%d "
+              "of=%d ip1=%d ip2=%d cubic=%d sgRot=%d fifoLR=%d scm1=%d pw2=%d comp=%d rotCopy=%d "
+              "pushDesc=%d drlr=%d asyncQ=%d",
+              device, priorityName(g.queuePriority), state.getFaultInfo ? 1 : 0,
+              g.astcDecode ? 1 : 0, g.pipelineFeedback ? 1 : 0, g.shading ? 1 : 0,
+              g.rays ? 1 : 0, g.capture ? 1 : 0, g.opticalFlow ? 1 : 0,
+              g.imageProcessing ? 1 : 0, g.imageProcessing2 ? 1 : 0, g.cubicWeights ? 1 : 0,
+              g.subgroupRotate ? 1 : 0, g.fifoLatestReady ? 1 : 0,
+              g.swapchainMaintenance1 ? 1 : 0, g.presentWait2 ? 1 : 0,
+              g.imageCompression ? 1 : 0, g.rotatedCopy ? 1 : 0, g.pushDescriptor ? 1 : 0,
+              g.dynamicRenderingLocalRead ? 1 : 0, g.asyncCompute ? 1 : 0);
     }
     std::lock_guard lock(gLock);
     gDevices[device] = state;

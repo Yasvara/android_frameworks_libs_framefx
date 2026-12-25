@@ -79,9 +79,23 @@ void Channel::write(const LuwesSettings& luwes, const std::vector<uint8_t>& keli
         next += length;
     };
     if (luwes.on()) {
-        const uint8_t d[kLuwesSectionSize] = {kLuwesMajor, static_cast<uint8_t>(luwes.multiplier),
-                                              static_cast<uint8_t>(luwes.mode),
-                                              luwes.hudProtection ? kLuwesHudProtection : uint8_t{0}};
+        const uint8_t flags =
+                (luwes.ownEngine ? kLuwesOwnEngine : uint8_t{0}) |
+                (luwes.pacing == PacingMode::kTargetFps ? kLuwesPacingTarget : uint8_t{0}) |
+                (luwes.capReal ? kLuwesCapReal : uint8_t{0}) |
+                (luwes.lowLatency ? kLuwesLowLatency : uint8_t{0}) |
+                static_cast<uint8_t>((static_cast<uint8_t>(luwes.presentMode) & 0x3)
+                                     << kLuwesPresentModeShift);
+        const uint8_t d[kLuwesSectionSize] = {
+                kLuwesMajor,
+                static_cast<uint8_t>(luwes.multiplier),
+                static_cast<uint8_t>(luwes.mode),
+                flags,
+                static_cast<uint8_t>(luwes.targetFps),
+                static_cast<uint8_t>(luwes.minFps),
+                static_cast<uint8_t>(luwes.quality),
+                static_cast<uint8_t>(luwes.surfaceHz),
+        };
         section(kSectionLuwes, d, sizeof(d));
     }
     if (!kelir.empty()) section(kSectionKelir, kelir.data(), kelir.size());

@@ -383,3 +383,51 @@ pub unsafe extern "C" fn framefx_kelir_ray_failed(scene: *mut RayScene, id: u64)
     // SAFETY: per this function's contract.
     unsafe { &mut *scene }.failed(id);
 }
+
+/// # Safety
+/// `slots` points at 3 `LutSlotQuery` entries (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_kelir_select_lut_slot(
+    slots: *const crate::ring::LutSlotQuery,
+    completed: u64,
+    plan_has_luts: bool,
+    current: i32,
+) -> crate::ring::LutSlotChoice {
+    if slots.is_null() {
+        return crate::ring::LutSlotChoice {
+            slot: -1,
+            needs_upload: false,
+            _pad: [0; 3],
+        };
+    }
+    // SAFETY: per this function's contract.
+    unsafe {
+        crate::ring::select_lut_slot(
+            &*slots.cast::<[crate::ring::LutSlotQuery; crate::ring::K_LUTS]>(),
+            completed,
+            plan_has_luts,
+            current,
+        )
+    }
+}
+
+/// # Safety
+/// `last_uses` points at 4 `u64` entries (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_kelir_select_retired_ubo(
+    last_uses: *const u64,
+    completed: u64,
+    current_ubo: i32,
+) -> i32 {
+    if last_uses.is_null() {
+        return -1;
+    }
+    // SAFETY: per this function's contract.
+    unsafe {
+        crate::ring::select_retired_ubo(
+            &*last_uses.cast::<[u64; crate::ring::K_UBOS]>(),
+            completed,
+            current_ubo,
+        )
+    }
+}

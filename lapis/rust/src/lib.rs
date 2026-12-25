@@ -5,6 +5,7 @@
 //! frame it recorded into the arrays of `model`; nothing here allocates per call beyond the
 //! classifier's own scratch, and nothing panics on malformed input.
 
+mod alih_neon;
 mod alpha;
 mod classify;
 mod ffi;
@@ -12,6 +13,7 @@ mod gbuffer;
 mod glass;
 mod model;
 mod orient;
+mod projection;
 mod roles;
 mod scene;
 mod shading;

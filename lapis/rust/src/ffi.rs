@@ -805,3 +805,501 @@ pub unsafe extern "C" fn framefx_lapis_alpha_eval(
         crate::alpha::Verdict::Unknown => 2,
     }
 }
+
+// --- Projection & LightVote FFI ---
+
+#[repr(C)]
+pub struct FloatBlock {
+    pub data: *const f32,
+    pub len: usize,
+}
+
+/// # Safety
+/// `blocks` points to `count` valid `FloatBlock`s.
+unsafe fn gather_blocks<'a>(blocks: *const FloatBlock, count: usize) -> Vec<&'a [f32]> {
+    let mut out: Vec<&'a [f32]> = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: `i < count` and caller guarantees `blocks` has `count` elements.
+        let b = unsafe { &*blocks.add(i) };
+        if b.data.is_null() || b.len == 0 {
+            out.push(&[]);
+        } else {
+            // SAFETY: caller guarantees `b.data` holds `b.len` readable floats.
+            out.push(unsafe { core::slice::from_raw_parts(b.data, b.len) });
+        }
+    }
+    out
+}
+
+/// # Safety
+/// `m` points to 16 floats; `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_as_projection(
+    m: *const f32,
+    row_major: bool,
+    out: *mut crate::projection::Projection,
+) -> bool {
+    if m.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: `m` holds 16 floats and `out` is writable per contract.
+    unsafe {
+        let mat = &*(m as *const [f32; 16]);
+        match crate::projection::as_projection(mat, row_major) {
+            Some(p) => {
+                out.write(p);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `p` is valid.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_fov_y(
+    p: *const crate::projection::Projection,
+) -> f32 {
+    if p.is_null() {
+        return 0.0;
+    }
+    // SAFETY: `p` is non-null and valid per contract.
+    unsafe { (*p).fov_y() }
+}
+
+/// # Safety
+/// `p` is valid.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_aspect(
+    p: *const crate::projection::Projection,
+) -> f32 {
+    if p.is_null() {
+        return 0.0;
+    }
+    // SAFETY: `p` is non-null and valid per contract.
+    unsafe { (*p).aspect() }
+}
+
+/// # Safety
+/// `p` is valid; `near` and `far` are writable.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_planes(
+    p: *const crate::projection::Projection,
+    range: u8,
+    near: *mut f32,
+    far: *mut f32,
+) -> bool {
+    if p.is_null() || near.is_null() || far.is_null() {
+        return false;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        match (*p).planes(range) {
+            Some((n, f)) => {
+                near.write(n);
+                far.write(f);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `blocks` holds `count` valid `FloatBlock`s; `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_find_view_projection(
+    blocks: *const FloatBlock,
+    count: usize,
+    aspect: f32,
+    out: *mut crate::projection::ViewProjection,
+) -> bool {
+    if out.is_null() || (count > 0 && blocks.is_null()) {
+        return false;
+    }
+    // SAFETY: `blocks` and `out` are valid per contract.
+    unsafe {
+        let gathered = gather_blocks(blocks, count);
+        match crate::projection::find_view_projection(&gathered, aspect) {
+            Some(vp) => {
+                out.write(vp);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `vp` holds 16 floats; `out` holds 3 writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_eye_of(vp: *const f32, out: *mut f32) -> bool {
+    if vp.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: `vp` holds 16 floats and `out` holds 3 floats per contract.
+    unsafe {
+        match crate::projection::eye_of(&*(vp as *const [f32; 16])) {
+            Some(e) => {
+                core::ptr::copy_nonoverlapping(e.as_ptr(), out, 3);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `blocks` holds `count` valid `FloatBlock`s; `eye` is null or 3 floats; `out` is 3 writable
+/// floats; `scales` is null or 3 writable floats; `matrix` is null or 16 writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_find_light_direction(
+    blocks: *const FloatBlock,
+    count: usize,
+    reversed: bool,
+    eye: *const f32,
+    out: *mut f32,
+    scales: *mut f32,
+    matrix: *mut f32,
+) -> bool {
+    if out.is_null() || (count > 0 && blocks.is_null()) {
+        return false;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        let gathered = gather_blocks(blocks, count);
+        let eye_opt = if eye.is_null() {
+            None
+        } else {
+            Some(&*(eye as *const [f32; 3]))
+        };
+        match crate::projection::find_light_direction(&gathered, reversed, eye_opt) {
+            Some((dir, sc, mat)) => {
+                core::ptr::copy_nonoverlapping(dir.as_ptr(), out, 3);
+                if !scales.is_null() {
+                    core::ptr::copy_nonoverlapping(sc.as_ptr(), scales, 3);
+                }
+                if !matrix.is_null() {
+                    core::ptr::copy_nonoverlapping(mat.as_ptr(), matrix, 16);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `blocks` holds `count` valid `FloatBlock`s; `out` holds `cap` writable `LightMatrix` entries.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_matrices(
+    blocks: *const FloatBlock,
+    count: usize,
+    out: *mut crate::projection::LightMatrix,
+    cap: usize,
+) -> usize {
+    if count > 0 && blocks.is_null() {
+        return 0;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        let gathered = gather_blocks(blocks, count);
+        let mats = crate::projection::light_matrices(&gathered);
+        if !out.is_null() {
+            let n = mats.len().min(cap);
+            core::ptr::copy_nonoverlapping(mats.as_ptr(), out, n);
+        }
+        mats.len()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn framefx_lapis_projection_vote_new() -> *mut crate::projection::ProjectionVote {
+    Box::into_raw(Box::new(crate::projection::ProjectionVote::new()))
+}
+
+/// # Safety
+/// `v` was returned by `framefx_lapis_projection_vote_new` or is null.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_vote_free(
+    v: *mut crate::projection::ProjectionVote,
+) {
+    if !v.is_null() {
+        // SAFETY: `v` came from `Box::into_raw`.
+        drop(unsafe { Box::from_raw(v) });
+    }
+}
+
+/// # Safety
+/// `v` is valid; `floats` holds `count` readable floats.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_vote_scan(
+    v: *mut crate::projection::ProjectionVote,
+    floats: *const f32,
+    count: usize,
+    aspect: f32,
+    range: u8,
+    tag: u64,
+    base_offset: usize,
+) {
+    if v.is_null() || floats.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: `v` and `floats` are valid per contract.
+    unsafe {
+        let slice = core::slice::from_raw_parts(floats, count);
+        (*v).scan(slice, aspect, range, tag, base_offset);
+    }
+}
+
+/// # Safety
+/// `v`, `out`, `near`, `far` are valid; `hits` is null or holds 4 entries; `hit_count` is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_vote_best(
+    v: *const crate::projection::ProjectionVote,
+    out: *mut crate::projection::Projection,
+    near: *mut f32,
+    far: *mut f32,
+    hits: *mut crate::projection::ProjectionHit,
+    hit_count: *mut usize,
+) -> bool {
+    if v.is_null() || out.is_null() || near.is_null() || far.is_null() {
+        return false;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        match (*v).best() {
+            Some((p, n, f, h)) => {
+                out.write(p);
+                near.write(n);
+                far.write(f);
+                if !hits.is_null() && !hit_count.is_null() {
+                    core::ptr::copy_nonoverlapping(h.as_ptr(), hits, h.len());
+                    hit_count.write(h.len());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `v` is valid.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_projection_vote_clear(
+    v: *mut crate::projection::ProjectionVote,
+) {
+    if !v.is_null() {
+        // SAFETY: `v` is valid per contract.
+        unsafe { (*v).clear() };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn framefx_lapis_light_vote_new() -> *mut crate::projection::LightVote {
+    Box::into_raw(Box::new(crate::projection::LightVote::new()))
+}
+
+/// # Safety
+/// `v` was returned by `framefx_lapis_light_vote_new` or is null.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_vote_free(v: *mut crate::projection::LightVote) {
+    if !v.is_null() {
+        // SAFETY: `v` came from `Box::into_raw`.
+        drop(unsafe { Box::from_raw(v) });
+    }
+}
+
+/// # Safety
+/// `v` is valid; `blocks` holds `count` valid `FloatBlock`s; `eye` is null or 3 floats;
+/// `region` is null or 4 floats.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_vote_add(
+    v: *mut crate::projection::LightVote,
+    blocks: *const FloatBlock,
+    count: usize,
+    reversed: bool,
+    eye: *const f32,
+    draws: u32,
+    image: u64,
+    flips_y: bool,
+    region: *const f32,
+) {
+    if v.is_null() || (count > 0 && blocks.is_null()) {
+        return;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        let gathered = gather_blocks(blocks, count);
+        let eye_opt = if eye.is_null() {
+            None
+        } else {
+            Some(&*(eye as *const [f32; 3]))
+        };
+        let region_opt = if region.is_null() {
+            None
+        } else {
+            Some(&*(region as *const [f32; 4]))
+        };
+        (*v).add(&gathered, reversed, eye_opt, draws, image, flips_y, region_opt);
+    }
+}
+
+/// # Safety
+/// `v` is valid; `out` and `scales` each hold 3 writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_vote_settle(
+    v: *mut crate::projection::LightVote,
+    out: *mut f32,
+    scales: *mut f32,
+) -> bool {
+    if v.is_null() || out.is_null() || scales.is_null() {
+        return false;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        match (*v).settle() {
+            Some((dir, sc)) => {
+                core::ptr::copy_nonoverlapping(dir.as_ptr(), out, 3);
+                core::ptr::copy_nonoverlapping(sc.as_ptr(), scales, 3);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// # Safety
+/// `v` is valid; `out` is null or holds `cap` writable `LightCascade` entries.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_vote_cascades(
+    v: *const crate::projection::LightVote,
+    out: *mut crate::projection::LightCascade,
+    cap: usize,
+) -> usize {
+    if v.is_null() {
+        return 0;
+    }
+    // SAFETY: pointers are valid per contract.
+    unsafe {
+        let cascades = (*v).cascades();
+        if !out.is_null() {
+            let n = cascades.len().min(cap);
+            core::ptr::copy_nonoverlapping(cascades.as_ptr(), out, n);
+        }
+        cascades.len()
+    }
+}
+
+/// # Safety
+/// `v` is valid.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_light_vote_frame(
+    v: *const crate::projection::LightVote,
+) -> u64 {
+    if v.is_null() {
+        return 0;
+    }
+    // SAFETY: `v` is valid per contract.
+    unsafe { (*v).frame_count() }
+}
+
+// --- Recorder / Alih / Fontscan NEON helpers ---
+
+/// # Safety
+/// `p` holds `n` readable bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_hash_bytes(p: *const u8, n: usize, seed: u64) -> u64 {
+    if p.is_null() || n == 0 {
+        return seed;
+    }
+    // SAFETY: per this function's contract.
+    unsafe { crate::alih_neon::hash_bytes(core::slice::from_raw_parts(p, n), seed) }
+}
+
+#[no_mangle]
+pub extern "C" fn framefx_lapis_alih_mix(h: u64, v: u64) -> u64 {
+    crate::alih_neon::alih_mix(h, v)
+}
+
+#[no_mangle]
+pub extern "C" fn framefx_lapis_alih_slot(atlas: u32, key: u64) -> u64 {
+    crate::alih_neon::alih_slot(atlas, key)
+}
+
+/// # Safety
+/// `data` holds `count * index_size` readable bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_index_minmax(
+    data: *const u8,
+    index_size: u32,
+    count: usize,
+) -> crate::alih_neon::IndexMinMax {
+    if data.is_null() || count == 0 {
+        return crate::alih_neon::IndexMinMax {
+            low: u32::MAX,
+            high: 0,
+        };
+    }
+    let Some(bytes) = count.checked_mul(index_size as usize) else {
+        return crate::alih_neon::IndexMinMax {
+            low: u32::MAX,
+            high: 0,
+        };
+    };
+    // SAFETY: per this function's contract.
+    unsafe {
+        crate::alih_neon::index_minmax(core::slice::from_raw_parts(data, bytes), index_size, count)
+    }
+}
+
+/// # Safety
+/// `buf` holds `len` readable bytes; `out_offsets` holds `out_cap` writable `u32`s.
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_find_font_magic_offsets(
+    buf: *const u8,
+    len: usize,
+    out_offsets: *mut u32,
+    out_cap: usize,
+) -> usize {
+    if buf.is_null() || out_offsets.is_null() || len < 12 || out_cap == 0 {
+        return 0;
+    }
+    // SAFETY: per this function's contract.
+    unsafe {
+        crate::alih_neon::find_font_magic_offsets(
+            core::slice::from_raw_parts(buf, len),
+            core::slice::from_raw_parts_mut(out_offsets, out_cap),
+        )
+    }
+}
+
+/// # Safety
+/// `head` holds 12 readable bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_validate_sfnt_header(head: *const u8) -> u16 {
+    if head.is_null() {
+        return 0;
+    }
+    // SAFETY: per this function's contract.
+    unsafe { crate::alih_neon::validate_sfnt_header(&*head.cast::<[u8; 12]>()) }
+}
+
+/// # Safety
+/// `records` holds `len` readable bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn framefx_lapis_scan_sfnt_records(
+    records: *const u8,
+    len: usize,
+    count: u16,
+) -> crate::alih_neon::SfntScanResult {
+    if records.is_null() || len == 0 {
+        return crate::alih_neon::SfntScanResult::default();
+    }
+    // SAFETY: per this function's contract.
+    unsafe {
+        crate::alih_neon::scan_sfnt_records(core::slice::from_raw_parts(records, len), count)
+    }
+}

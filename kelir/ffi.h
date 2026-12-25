@@ -27,6 +27,17 @@ struct ControllerUpdate {
     uint8_t action;  // kControllerKeep, kControllerOff, kControllerCompile
     bool changed;
 };
+struct LutSlotQuery {
+    bool filled;
+    bool matches_plan;
+    uint8_t _pad[6];
+    uint64_t last_use;
+};
+struct LutSlotChoice {
+    int32_t slot;
+    bool needs_upload;
+    uint8_t _pad[3];
+};
 inline constexpr uint8_t kControllerKeep = 0;
 inline constexpr uint8_t kControllerOff = 1;
 inline constexpr uint8_t kControllerCompile = 2;
@@ -72,6 +83,10 @@ ControllerUpdate framefx_kelir_controller_update(ControllerCore* c, const uint8_
                                                  size_t length, bool planEmpty);
 // Sizes of KindInfo, Stack, Step, PlanCore, Program, FrameInfo, ControllerCore, Target.
 void framefx_kelir_sizes(size_t out[8]);
+LutSlotChoice framefx_kelir_select_lut_slot(const LutSlotQuery slots[3], uint64_t completed,
+                                            bool plan_has_luts, int32_t current);
+int32_t framefx_kelir_select_retired_ubo(const uint64_t last_uses[4], uint64_t completed,
+                                         int32_t current_ubo);
 }
 #pragma clang diagnostic pop
 

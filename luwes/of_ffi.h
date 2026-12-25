@@ -138,6 +138,52 @@ struct CutMetrics {
 };
 static_assert(sizeof(CutMetrics) == 24 && offsetof(CutMetrics, is_cut) == 20);
 
+struct ThumbVoteFfi {
+    uint64_t err[4];
+    float shown;
+    bool flat;
+    uint8_t _pad[3];
+};
+static_assert(sizeof(ThumbVoteFfi) == 40);
+
+struct VelocitySampleFfi {
+    float raw[2];
+    float camera[2];
+};
+
+struct VelocityEncodingFfi {
+    float bias;
+    float scale[2];
+    float residual;
+    float inliers;
+    float confidence;
+    uint8_t kind;
+    uint8_t _pad[3];
+};
+static_assert(sizeof(VelocityEncodingFfi) == 28);
+
+struct VelocityFilterStatsFfi {
+    double err_sum;
+    size_t out_count;
+    uint32_t err_count;
+    uint32_t _pad;
+};
+
+struct VelocityAdoptStateFfi {
+    VelocityEncodingFfi candidate;
+    VelocityEncodingFfi last;
+    float bias;
+    float scale[2];
+    float confidence;
+    uint32_t fits;
+    uint32_t adopted;
+    uint32_t contradicted;
+    uint8_t kind;
+    bool flipped;
+    bool candidate_flipped;
+    uint8_t _pad;
+};
+
 extern "C" {
 
 bool framefx_afme_invert_4x4(const float m[16], float out[16]);
@@ -172,6 +218,25 @@ CutMetrics framefx_afme_eval_cut_unified(const uint16_t* raw_rgba16f, size_t fp1
                                          const uint8_t* prev_luma, const uint8_t* cur_luma,
                                          size_t luma_count, const float* flow_xy, size_t grid_w,
                                          size_t grid_h);
+
+ThumbVoteFfi framefx_afme_compare_thumbs(size_t w, size_t h, const uint8_t* real_rgba,
+                                         const uint8_t* scene_rgba, int32_t current);
+int32_t framefx_afme_vote_of(const ThumbVoteFfi* v);
+
+void framefx_afme_camera_axes(const float vp[16], float out[16]);
+void framefx_afme_toward_eye(const float vp[16], const double eye[3], float out[16]);
+bool framefx_afme_relative_camera(const float vp[16], float inverse[16], float view_projection[16],
+                                  double eye[3]);
+
+float framefx_afme_half_to_float(uint16_t h);
+VelocityFilterStatsFfi framefx_afme_filter_velocity_samples(const uint16_t* raw,
+                                                            const uint16_t* field, size_t count,
+                                                            float level_to_frame,
+                                                            VelocitySampleFfi* out_straight,
+                                                            VelocitySampleFfi* out_flipped);
+bool framefx_afme_adopt_velocity_fit(VelocityAdoptStateFfi* st, const VelocityEncodingFfi* a,
+                                     const VelocityEncodingFfi* b, uint32_t extent_w,
+                                     uint32_t extent_h);
 
 }  // extern "C"
 

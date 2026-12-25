@@ -7,57 +7,65 @@
 
 #include "src/safety.h"
 
-#include <android-base/stringprintf.h>
 #include <fcntl.h>
 #include <log/log.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <mutex>
-#include <string>
 
+#include "src/core_ffi.h"
 #include "src/engine.h"
 
 namespace framefx::safety {
 namespace {
 
-constexpr const char* kNames[kFeatureCount] = {"shading-rate", "rays", "transparency-cut"};
-// About ten seconds of play.
 constexpr uint32_t kCleanPresents = 600;
 
 std::mutex gLock;
-bool gDecided[kFeatureCount] = {};
-bool gAllowed[kFeatureCount] = {};
-bool gArmed[kFeatureCount] = {};
+FfxSafetyState gState = {};
 std::atomic<uint32_t> gPresents{0};
 std::atomic<bool> gCleared{false};
 
-std::string markerOf(Feature f) {
-    return android::base::StringPrintf("/data/user/%u/%s/cache/framefx-running-%s",
-                                       getuid() / 100000, Engine::get().package().c_str(),
-                                       kNames[f]);
+bool formatMarker(Feature f, char* buf, size_t cap) {
+    const std::string& pkg = Engine::get().package();
+    return ffx_safety_marker_path(getuid() / 100000, reinterpret_cast<const uint8_t*>(pkg.data()),
+                                  pkg.size(), static_cast<uint32_t>(f),
+                                  reinterpret_cast<uint8_t*>(buf), cap) > 0;
 }
 
 }  // namespace
 
 bool allowed(Feature f) {
     std::lock_guard lock(gLock);
-    if (gDecided[f]) return gAllowed[f];
-    gDecided[f] = true;
-    const std::string marker = markerOf(f);
-    if (access(marker.c_str(), F_OK) == 0) {
-        // The last start ended with this feature on and the marker still set.
-        unlink(marker.c_str());
-        ALOGW("%s: %s off for this start: the game stopped before it ran clean last time",
-              Engine::get().package().c_str(), kNames[f]);
-        gAllowed[f] = false;
+    const uint8_t kind = ffx_safety_begin_check(&gState, static_cast<uint32_t>(f));
+    if (kind == 0 || kind == 1) return false;
+    if (kind == 2) return true;
+
+    char marker[512];
+    if (!formatMarker(f, marker, sizeof(marker))) return true;
+
+    const bool exists = access(marker, F_OK) == 0;
+    bool created = false;
+    if (!exists && kind == 3) {
+        const int fd = open(marker, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            close(fd);
+            created = true;
+        }
+    }
+
+    FfxSafetyCheckOutcome out = {};
+    if (!ffx_safety_finish_check(&gState, static_cast<uint32_t>(f), exists, created, &out)) {
         return false;
     }
-    const int fd = open(marker.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
-    if (fd >= 0) close(fd);
-    gArmed[f] = fd >= 0;
-    gAllowed[f] = true;
-    return true;
+    if (out.should_unlink) unlink(marker);
+    if (out.should_log_disabled) {
+        const char* name = ffx_safety_feature_name(static_cast<uint32_t>(f));
+        ALOGW("%s: %s off for this start: the game stopped before it ran clean last time",
+              Engine::get().package().c_str(), name != nullptr ? name : "?");
+    }
+    return out.allowed;
 }
 
 void onPresent() {
@@ -65,9 +73,11 @@ void onPresent() {
     if (gPresents.fetch_add(1, std::memory_order_relaxed) + 1 < kCleanPresents) return;
     std::lock_guard lock(gLock);
     if (gCleared.exchange(true)) return;
+    const uint8_t mask = ffx_safety_mark_cleared(&gState);
     for (int f = 0; f < kFeatureCount; f++) {
-        if (gArmed[f]) unlink(markerOf(static_cast<Feature>(f)).c_str());
-        gArmed[f] = false;
+        if ((mask & (1u << f)) == 0) continue;
+        char marker[512];
+        if (formatMarker(static_cast<Feature>(f), marker, sizeof(marker))) unlink(marker);
     }
 }
 

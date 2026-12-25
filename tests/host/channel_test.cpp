@@ -58,9 +58,9 @@ std::vector<uint8_t> Channel(const std::vector<Entry>& entries, uint32_t sequenc
     return c;
 }
 
-// Pentas encodes these exact bytes for Luwes 3x, Interpolate, HUD protection on
+// Pentas encodes these exact bytes for Luwes 3x, Interpolate
 // (LuwesSettingsTest in Pentas pins the same array).
-const std::vector<uint8_t> kLuwes3xInterpolateHud = {1, 3, 1, 1, 0, 0, 0, 0};
+const std::vector<uint8_t> kLuwes3xInterpolateHud = {1, 3, 1, 0, 0, 0, 0, 0};
 
 TEST(Channel, DecodesBothSections) {
     const std::vector<uint8_t> kelir(kKelirHeaderSize + kKelirNodeSize, 7);
@@ -78,7 +78,6 @@ TEST(Channel, DecodesBothSections) {
     ASSERT_TRUE(DecodeLuwes(s.luwes, s.luwesLength, &luwes));
     EXPECT_EQ(3, luwes.multiplier);
     EXPECT_EQ(Mode::kInterpolate, luwes.mode);
-    EXPECT_TRUE(luwes.hudProtection);
     EXPECT_TRUE(luwes.on());
 }
 
@@ -166,7 +165,6 @@ TEST(Luwes, AcceptsEveryValidSetting) {
                 ASSERT_TRUE(DecodeLuwes(d, sizeof(d), &s));
                 EXPECT_EQ(multiplier, s.multiplier);
                 EXPECT_EQ(static_cast<Mode>(mode), s.mode);
-                EXPECT_EQ((flags & 1) != 0, s.hudProtection);
                 EXPECT_EQ((flags & 2) != 0, s.ownEngine);
                 EXPECT_EQ(PacingMode::kMultiplier, s.pacing);
                 EXPECT_EQ(multiplier != 0, s.on());
@@ -174,7 +172,7 @@ TEST(Luwes, AcceptsEveryValidSetting) {
         }
     }
     // Target FPS mode (uncapped and capReal) with Dynamic mode
-    const uint8_t targetUncapped[] = {1, 0, 2, kLuwesHudProtection | kLuwesPacingTarget, 120, 0, 0, 0};
+    const uint8_t targetUncapped[] = {1, 0, 2, kLuwesPacingTarget, 120, 0, 0, 0};
     LuwesSettings t;
     ASSERT_TRUE(DecodeLuwes(targetUncapped, sizeof(targetUncapped), &t));
     EXPECT_TRUE(t.on());
@@ -183,20 +181,42 @@ TEST(Luwes, AcceptsEveryValidSetting) {
     EXPECT_EQ(120, t.targetFps);
     EXPECT_FALSE(t.capReal);
 
-    const uint8_t targetCapped[] = {1, 0, 1, kLuwesHudProtection | kLuwesPacingTarget | kLuwesCapReal, 90, 0, 0, 0};
+    const uint8_t targetCapped[] = {1, 0, 1, kLuwesPacingTarget | kLuwesCapReal, 90, 25, 1, 120};
     ASSERT_TRUE(DecodeLuwes(targetCapped, sizeof(targetCapped), &t));
     EXPECT_TRUE(t.on());
     EXPECT_EQ(PacingMode::kTargetFps, t.pacing);
     EXPECT_EQ(90, t.targetFps);
     EXPECT_TRUE(t.capReal);
+    EXPECT_EQ(25, t.minFps);
+    EXPECT_EQ(LuwesQuality::kClean, t.quality);
+    EXPECT_EQ(120, t.surfaceHz);
+
+    // Custom cadence: 3x with 40 fps base cap, low latency, mailbox present mode
+    const uint8_t customCadence[] = {
+            1, 3, 1,
+            static_cast<uint8_t>(kLuwesCapReal | kLuwesLowLatency |
+                                 (static_cast<uint8_t>(LuwesPresentMode::kMailbox)
+                                  << kLuwesPresentModeShift)),
+            40, 25, 2, 120};
+    ASSERT_TRUE(DecodeLuwes(customCadence, sizeof(customCadence), &t));
+    EXPECT_TRUE(t.on());
+    EXPECT_EQ(PacingMode::kMultiplier, t.pacing);
+    EXPECT_EQ(3, t.multiplier);
+    EXPECT_EQ(40, t.targetFps);
+    EXPECT_TRUE(t.capReal);
+    EXPECT_TRUE(t.lowLatency);
+    EXPECT_EQ(LuwesPresentMode::kMailbox, t.presentMode);
+    EXPECT_EQ(25, t.minFps);
+    EXPECT_EQ(LuwesQuality::kPerformance, t.quality);
+    EXPECT_EQ(120, t.surfaceHz);
 }
 
 TEST(Luwes, RejectsAnythingElse) {
-    const uint8_t good[] = {1, 2, 0, 1, 0, 0, 0, 0};
+    const uint8_t good[] = {1, 2, 0, 0, 0, 0, 0, 0};
     LuwesSettings s;
     ASSERT_TRUE(DecodeLuwes(good, sizeof(good), &s));
     EXPECT_FALSE(DecodeLuwes(good, sizeof(good) - 1, &s)) << "short";
-    const uint8_t longer[] = {1, 2, 0, 1, 0, 0, 0, 0, 0};
+    const uint8_t longer[] = {1, 2, 0, 0, 0, 0, 0, 0, 0};
     EXPECT_FALSE(DecodeLuwes(longer, sizeof(longer), &s)) << "long";
     struct Case {
         const char* what;
@@ -204,10 +224,11 @@ TEST(Luwes, RejectsAnythingElse) {
         uint8_t value;
     };
     for (const Case& k : {Case{"major", 0, 2}, Case{"multiplier 1", 1, 1},
-                          Case{"multiplier 5", 1, 5}, Case{"mode", 2, 3}, Case{"flags", 3, 16},
-                          Case{"capReal without target", 3, kLuwesCapReal},
-                          Case{"targetFps in mult mode", 4, 60},
-                          Case{"reserved", 7, 1}}) {
+                          Case{"multiplier 5", 1, 5}, Case{"mode", 2, 3}, Case{"flags", 3, 128},
+                          Case{"capReal without baseFps", 3, kLuwesCapReal},
+                          Case{"targetFps in uncapped mult mode", 4, 60},
+                          Case{"minFps too low", 5, 10}, Case{"quality invalid", 6, 3},
+                          Case{"surfaceHz too low", 7, 10}}) {
         uint8_t d[sizeof(good)];
         memcpy(d, good, sizeof(d));
         d[k.at] = k.value;
